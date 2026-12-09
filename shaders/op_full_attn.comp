@@ -1,6 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_integer_dot_product : require
 
 // Split-K pass 1 of decode full attention.
 // Each workgroup processes positions [y*chunk, min((y+1)*chunk, pos+1)) and writes a
@@ -41,6 +43,9 @@ shared vec4  s_qv4[512];
 shared vec4  s_p4[512];
 shared float s_tm[64];
 shared float s_ts[64];
+shared uvec4 s_qw[128];
+shared vec2  s_qd[64];
+shared float s_ss[64];
 
 void write_q4_64(uint dst_u32, uint d, float val) {
     uint b32 = d >> 5u;      // 0..7
@@ -131,9 +136,24 @@ void main() {
     }
     barrier();
 
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) s_qv4[hh * 64u + (d >> 3u) * 2u + (d & 1u)][(d >> 1u) & 3u] = q_rot[hh];
+    uint qj = d & 31u;
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        float am = subgroupClusteredMax(abs(q_rot[hh]), 32u);
+        int q8 = int(round(q_rot[hh] * (am > 0.0 ? 127.0 / am : 0.0)));
+        int qs = subgroupClusteredAdd(q8, 32u);
+        s_p4[hh * 64u + (d >> 2u)][d & 3u] = float(q8);
+        if (qj == 0u) s_qd[hh * 8u + (d >> 5u)] = vec2(am / 127.0, intBitsToFloat(8 * qs));
+        float ps = subgroupAdd(q_rot[hh] * k_rot);
+        if (subgroupElect()) s_ss[sg * 8u + hh] = ps;
+    }
     s_k[d]  = k_rot;
     barrier();
+
+    ivec4 qa = ivec4(s_p4[d * 2u]), qc = ivec4(s_p4[d * 2u + 1u]);
+    uint qe = uint(qa.x & 0xFF) | (uint(qa.z & 0xFF) << 8u) | (uint(qc.x & 0xFF) << 16u) | (uint(qc.z & 0xFF) << 24u);
+    uint qo = uint(qa.y & 0xFF) | (uint(qa.w & 0xFF) << 8u) | (uint(qc.y & 0xFF) << 16u) | (uint(qc.w & 0xFF) << 24u);
+    s_qw[d >> 1u][(d & 1u) * 2u] = qe;
+    s_qw[d >> 1u][(d & 1u) * 2u + 1u] = qo;
 
     uint k_layer_base = pc.kv_off;
     uint v_layer_base = pc.kv_off + pc.max_ctx * 72u; // 2 kv_heads * 36 uint32 = 72 uint32/tok
@@ -156,6 +176,12 @@ void main() {
     bool vhi = (d & 32u) != 0u;
     int vsh = int((d & 7u) * 4u);
 
+    float self_sc[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        self_sc[hh] = 0.0;
+        for (uint s = 0u; s < nsg; ++s) self_sc[hh] += s_ss[s * 8u + hh];
+    }
+
     float m_run[8], l_run[8], acc[8];
     [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) { m_run[hh] = -1e30; l_run[hh] = 0.0; acc[hh] = 0.0; }
 
@@ -165,11 +191,7 @@ void main() {
         float sc[8];
         [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] = 0.0;
         if (t == pc.pos) {
-            for (uint i = 0u; i < 64u; ++i) {
-                uint kq = (i >> 1u) * 8u + (i & 1u);
-                vec4 kk = vec4(s_k[kq], s_k[kq + 2u], s_k[kq + 4u], s_k[kq + 6u]);
-                [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] += dot(kk, s_qv4[hh * 64u + i]);
-            }
+            [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] = self_sc[hh];
         } else if (d < n) {
             uint kb4 = (kbase >> 2u) + t * 18u;
             uint kw9[36];
@@ -180,18 +202,22 @@ void main() {
             [[unroll]] for (uint b = 0u; b < 4u; ++b) {
                 vec2 ks = unpackHalf2x16(kw9[b * 9u]);
                 [[unroll]] for (uint hf = 0u; hf < 2u; ++hf) {
-                    float pt[8];
-                    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) pt[hh] = 0.0;
-                    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
-                        uint kw = kw9[b * 9u + 1u + hf * 4u + w];
-                        uint lo = kw & 0x0F0F0F0Fu, hi = (kw >> 4u) & 0x0F0F0F0Fu;
-                        vec4 k0 = vec4(float(lo & 255u), float((lo >> 8u) & 255u), float((lo >> 16u) & 255u), float(lo >> 24u)) - 8.0;
-                        vec4 k1 = vec4(float(hi & 255u), float((hi >> 8u) & 255u), float((hi >> 16u) & 255u), float(hi >> 24u)) - 8.0;
-                        uint qi = b * 16u + hf * 8u + w * 2u;
-                        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) pt[hh] += dot(k0, s_qv4[hh * 64u + qi]) + dot(k1, s_qv4[hh * 64u + qi + 1u]);
+                    uint o = b * 9u + 1u + hf * 4u;
+                    int k0 = int(kw9[o] & 0x0F0F0F0Fu),      k1 = int((kw9[o] >> 4u) & 0x0F0F0F0Fu);
+                    int k2 = int(kw9[o + 1u] & 0x0F0F0F0Fu), k3 = int((kw9[o + 1u] >> 4u) & 0x0F0F0F0Fu);
+                    int k4 = int(kw9[o + 2u] & 0x0F0F0F0Fu), k5 = int((kw9[o + 2u] >> 4u) & 0x0F0F0F0Fu);
+                    int k6 = int(kw9[o + 3u] & 0x0F0F0F0Fu), k7 = int((kw9[o + 3u] >> 4u) & 0x0F0F0F0Fu);
+                    float dk = (hf == 0u) ? ks.x : ks.y;
+                    uint qb = b * 2u + hf;
+                    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+                        uvec4 wa = s_qw[(hh * 8u + qb) * 2u], wb = s_qw[(hh * 8u + qb) * 2u + 1u];
+                        int id = dotPacked4x8EXT(int(wa.x), k0) + dotPacked4x8EXT(int(wa.y), k1)
+                               + dotPacked4x8EXT(int(wa.z), k2) + dotPacked4x8EXT(int(wa.w), k3)
+                               + dotPacked4x8EXT(int(wb.x), k4) + dotPacked4x8EXT(int(wb.y), k5)
+                               + dotPacked4x8EXT(int(wb.z), k6) + dotPacked4x8EXT(int(wb.w), k7);
+                        vec2 qd = s_qd[hh * 8u + qb];
+                        sc[hh] += float(id - floatBitsToInt(qd.y)) * (dk * qd.x);
                     }
-                    float kscale = (hf == 0u) ? ks.x : ks.y;
-                    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] += pt[hh] * kscale;
                 }
             }
         }
@@ -251,8 +277,6 @@ void main() {
         barrier();
     }
 
-    // Write this chunk's partial softmax state (unnormalized acc, m, l); merge kernel finishes it.
-    // Empty chunks naturally write m=-1e30, l=0, acc=0 -> zero weight in the merge.
     [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
         uint slot = (kvh * 8u + hh) * 64u + gl_WorkGroupID.y;
         part[slot * 256u + d] = acc[hh];

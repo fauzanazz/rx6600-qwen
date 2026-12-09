@@ -31,7 +31,7 @@ Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool
   --ctx 262144 --vram-limit-mb 6048 --threads 8 --no-self-test --moe-cpu-thr 0.15
 ```
 
-The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`: 47–48 tok/s decode on 513 tokens after a pause, 41.3 / 43.1 / 39.1 tok/s at 12K / 23K / 52K context). `--moe-cpu-thr 1.0` skips the CPU work but gives wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
+The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`: 47–48 tok/s decode on 513 tokens after a pause, 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context). `--moe-cpu-thr 1.0` skips the CPU work but gives wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
 
 `pi` uses provider `qwen35vk` in `~/.pi/agent/models.json` (`http://127.0.0.1:8085/v1`, model `qwen3.5-35b-a3b`, reasoning on, 262144 context). The `pi` default provider is still `commandcode`; select the model with `--provider qwen35vk`.
 
@@ -47,7 +47,7 @@ Restart rules (all learned the hard way):
 
 | Metric | Value |
 |---|---|
-| Decode | 47–48 tok/s short ctx (513 tokens); 41.3 / 43.1 / 39.1 tok/s at 12K / 23K / 52K context (257 tokens) |
+| Decode | 47–48 tok/s short ctx (513 tokens); 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context (257 tokens) |
 | Prefill (fresh prompt) | 193 tok/s @11.6K, 204 @23K, 181 @57K: the CPU computes uncached experts for ~95% of the token-layers. Cache-only (`--moe-cpu-thr 1.0`, wrong on some prompts) was 767 @4K, 589 @8.5K, 562 @17K, 536 @27K |
 | `--test-batch-equiv` | `cos=0.99227`, top-1 match |
 | VRAM | ~6030 MiB of 6048 limit; 83/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`) |
@@ -140,4 +140,4 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Repo state
 
-Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths), the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), and the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared and phase-split attention); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
+Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths), the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), and the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
