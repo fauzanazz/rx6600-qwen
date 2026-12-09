@@ -1114,7 +1114,7 @@ struct GpuGraph {
 
                 // Split-K attention: pass 1 computes per-chunk partials, pass 2 merges them.
                 uint32_t total_pos = pos + 1u;
-                uint32_t nsplit = std::min(64u, (total_pos + 63u) / 64u);
+                uint32_t nsplit = std::min(40u, (total_pos + 63u) / 64u);
                 uint32_t chunk = (total_pos + nsplit - 1u) / nsplit;
                 FullPC fpc{pos, kv_cap, 8192u, 8192u + 512u, g.kv_cache_off, g.qk_norm_off, cfg.rms_eps, cfg.rope_theta, chunk};
                 vk.cmd_dispatch(p_full, vk.pipe_layout_fused, ds_full_attn_split, &fpc, sizeof(fpc), 2, nsplit, 1);

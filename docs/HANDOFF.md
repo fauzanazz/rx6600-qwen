@@ -31,7 +31,7 @@ Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool
   --ctx 262144 --vram-limit-mb 6048 --threads 8 --no-self-test --moe-cpu-thr 0.15
 ```
 
-The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`, 42–44 tok/s decode on 513 tokens after a pause). `--moe-cpu-thr 1.0` gives the fastest decode (~47 tok/s) but wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
+The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`: 47–48 tok/s decode on 513 tokens after a pause, 41.3 / 43.1 / 39.1 tok/s at 12K / 23K / 52K context). `--moe-cpu-thr 1.0` skips the CPU work but gives wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
 
 `pi` uses provider `qwen35vk` in `~/.pi/agent/models.json` (`http://127.0.0.1:8085/v1`, model `qwen3.5-35b-a3b`, reasoning on, 262144 context). The `pi` default provider is still `commandcode`; select the model with `--provider qwen35vk`.
 
@@ -43,16 +43,16 @@ Restart rules (all learned the hard way):
 4. The Windows command line has a 32K limit; use `--prompt-file` for long CLI prompts.
 5. If `lld-link: Permission denied` appears, the exe is still running; kill it and rebuild.
 
-## Current performance (live server, `--moe-cpu-thr 1.0`)
+## Current performance (live server defaults `--moe-cpu-thr 0.15 --moe-swap 4`)
 
 | Metric | Value |
 |---|---|
-| Decode | ~53 tok/s short ctx; 46 / 41 / 34 / 31 tok/s at 4K / 8K / 17K / 27K |
-| Prefill (fresh prompt) | 767 tok/s @4K, 589 @8.5K, 562 @17K, 536 @27K |
-| `--test-batch-equiv` | `cos=0.99275`, top-1 match, 2048-token batch prefill 865 tok/s |
+| Decode | 47–48 tok/s short ctx (513 tokens); 41.3 / 43.1 / 39.1 tok/s at 12K / 23K / 52K context (257 tokens) |
+| Prefill (fresh prompt) | 193 tok/s @11.6K, 204 @23K, 181 @57K: the CPU computes uncached experts for ~95% of the token-layers. Cache-only (`--moe-cpu-thr 1.0`, wrong on some prompts) was 767 @4K, 589 @8.5K, 562 @17K, 536 @27K |
+| `--test-batch-equiv` | `cos=0.99227`, top-1 match |
 | VRAM | ~6030 MiB of 6048 limit; 83/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`) |
 
-Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K.
+Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K, parallel router top-K (`op_router_topk.comp`), vec4 F32 matvec (`matvec_f32.comp`), GQA-shared decode attention (`op_full_attn.comp`: one workgroup per KV head; per 256-position block, thread t scores position t for the 8 Q heads, then thread d accumulates output dim d over the block's V rows; split-K into up to 40 chunks of about 64 or more positions). Microbench at 52K positions: 710 µs (subgroup kernel) → 420 µs per layer.
 
 Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/gguf.hpp`, `src/unicode_cats.hpp`; token IDs match llama.cpp on 5 cases incl. a 14,812-token pi prompt), chat template renders tool JSON like the official `tojson`, server echoes the prefilled `<think>\n` opener, repetition penalty is opt-in (default 1.0 like llama.cpp).
 
@@ -126,7 +126,7 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Verification recipes
 
-- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.993`, same top-1.
+- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.99` (0.993 with `--moe-cpu-thr 1.0`), same top-1.
 - Quality vs llama.cpp: service `llama-ref` = `./baseline/llama-server.exe -m <gguf> --host 127.0.0.1 --port 8086 -ngl 99 --n-cpu-moe 28 -c 20480 -t 10 --jinja` (stop qwen35vk first; same port). Compare `/completion` `n_probs` with our `--prompt-file <f> --n-predict 1 --dump-logits <out.bin>`; probe prompts live in `toktest_tmp/probe_*.txt`, outputs `toktest_tmp/pl_*.bin`.
 - Real pi traffic: `python3 scripts/replay.py <tag> "Hi" "Bisa apa aja" ...` (needs `debug/pi_req.json`).
 - Kernel time: `scripts/prof_run.sh` (`QWENVK_PROF=1`, ~12.8K-token prefill).
@@ -140,4 +140,4 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Repo state
 
-Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths) and the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
+Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths), the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), and the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared and phase-split attention); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.

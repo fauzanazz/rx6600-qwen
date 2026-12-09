@@ -6,9 +6,6 @@
 // Each workgroup processes positions [y*chunk, min((y+1)*chunk, pos+1)) and writes a
 // partial online-softmax state (m, l, acc[256]) to the partials buffer instead of the
 // final output; op_full_attn_merge merges chunks and applies the gate.
-// Within a workgroup the inner loop is subgroup-parallel: each subgroup strides over
-// the chunk's positions independently using only subgroup reductions (ZERO barriers in
-// the inner loop), merged once at the end via shared memory.
 //
 // Runs q_norm, k_norm, partial RoPE (rdim=64), Q4_64 quantized KV cache,
 // GQA online-softmax attention.
@@ -19,6 +16,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
 layout(std430, binding = 1)           buffer BufKV    { uint  kv_u32[]; };
+layout(std430, binding = 1) readonly  buffer BufKV4   { uvec4 kv_u4[]; };
 layout(std430, binding = 2) readonly  buffer BufNorms { float nw[]; };
 layout(std430, binding = 3) writeonly buffer BufPart  { float part[]; };
 
@@ -38,12 +36,11 @@ shared float s_q[256];
 shared float s_k[256];
 shared float s_v[256];
 shared float s_red[72];
-shared uint  s_q4[256];
 shared float s_sc[8];
-shared float s_qr[2048];
-shared float s_pm[8];        // per-subgroup partial max
-shared float s_pl[8];        // per-subgroup partial l_sum
-shared float s_pacc[2048];   // per-subgroup partial acc (8 subgroups x 256 dims)
+shared vec4  s_qv4[512];
+shared vec4  s_p4[512];
+shared float s_tm[64];
+shared float s_ts[64];
 
 void write_q4_64(uint dst_u32, uint d, float val) {
     uint b32 = d >> 5u;      // 0..7
@@ -61,7 +58,7 @@ void write_q4_64(uint dst_u32, uint d, float val) {
     float sc = s_sc[b32];
     float isc = (sc > 0.0) ? (1.0 / sc) : 0.0;
     int qi = clamp(int(round(val * isc)) + 8, 0, 15);
-    s_q4[d] = uint(qi);
+    s_q[d] = float(qi);
     barrier();
 
     // 4 blocks of 64: threads 0..3 write scale word, threads 0..31 write packed nibble words
@@ -74,7 +71,7 @@ void write_q4_64(uint dst_u32, uint d, float val) {
         uint src0  = blk64 * 64u + w_idx * 8u;
         uint packed = 0u;
         for (uint k = 0u; k < 8u; ++k) {
-            packed |= (s_q4[src0 + k] << (k * 4u));
+            packed |= (uint(s_q[src0 + k]) << (k * 4u));
         }
         kv_u32[dst_u32 + blk64 * 9u + 1u + w_idx] = packed;
     }
@@ -103,7 +100,7 @@ void main() {
         float tot = 0.0;
         for (uint s = 0u; s < nsg; ++s) tot += s_red[s * 9u + hh];
         float q_inv = inversesqrt(tot / 256.0 + pc.rms_eps);
-        s_qr[hh * 256u + d] = qv[hh] * q_inv * nw[pc.norm_off + d];
+        s_qv4[hh * 64u + (d >> 2u)][d & 3u] = qv[hh] * q_inv * nw[pc.norm_off + d];
     }
     float ktot = 0.0;
     for (uint s = 0u; s < nsg; ++s) ktot += s_red[s * 9u + 8u];
@@ -116,27 +113,25 @@ void main() {
 
     // 3. Partial NeoX RoPE on first 64 dims (pairs: d and d+32 for d < 32)
     float q_rot[8];
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qr[hh * 256u + d];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qv4[hh * 64u + (d >> 2u)][d & 3u];
     float k_rot = s_k[d];
     if (d < 32u) {
         float freq = 1.0 / pow(pc.rope_theta, float(2u * d) / 64.0);
         float ang  = float(pc.pos) * freq;
         float c = cos(ang), s = sin(ang);
-        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qr[hh * 256u + d] * c - s_qr[hh * 256u + d + 32u] * s;
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qv4[hh * 64u + (d >> 2u)][d & 3u] * c - s_qv4[hh * 64u + ((d + 32u) >> 2u)][d & 3u] * s;
         k_rot = s_k[d] * c - s_k[d + 32u] * s;
     } else if (d < 64u) {
         uint p = d - 32u;
         float freq = 1.0 / pow(pc.rope_theta, float(2u * p) / 64.0);
         float ang  = float(pc.pos) * freq;
         float c = cos(ang), s = sin(ang);
-        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qr[hh * 256u + p] * s + s_qr[hh * 256u + d] * c;
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qv4[hh * 64u + (p >> 2u)][p & 3u] * s + s_qv4[hh * 64u + (d >> 2u)][d & 3u] * c;
         k_rot = s_k[p] * s + s_k[d] * c;
     }
     barrier();
 
-    // Publish rotated Q/K to shared so ANY lane can read ANY dim in the subgroup-parallel loop
-    // (s_q itself cannot be reused: write_q4_64 clobbers it with abs values)
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] = q_rot[hh];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) s_qv4[hh * 64u + (d >> 3u) * 2u + (d & 1u)][(d >> 1u) & 3u] = q_rot[hh];
     s_k[d]  = k_rot;
     barrier();
 
@@ -149,96 +144,121 @@ void main() {
     }
     barrier();
 
-    // 5. Subgroup-parallel online-softmax GQA attention over t = 0..pc.pos
-    // Each subgroup handles positions t = sg, sg+nsg, sg+2*nsg, ... with no barriers.
-    // Lane covers dims [lane*dpl, lane*dpl+dpl) so one subgroup spans all 256 dims.
     float scale = inversesqrt(256.0);
-    uint lane = gl_SubgroupInvocationID;
-    uint sgsz = gl_SubgroupSize;
-    uint dpl  = 256u / sgsz;          // 8 on wave32, 4 on wave64
-
-    float m_max[8], l_sum[8], acc[64];
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) { m_max[hh] = -1e30; l_sum[hh] = 0.0; }
-    [[unroll]] for (uint i = 0u; i < 64u; ++i) acc[i] = 0.0;
-
-    uint total  = pc.pos + 1u;
-    uint csize  = (pc.chunk_size == 0u) ? total : pc.chunk_size;
+    uint total = pc.pos + 1u;
+    uint csize = (pc.chunk_size == 0u) ? total : pc.chunk_size;
     uint cstart = gl_WorkGroupID.y * csize;
-    uint cend   = min(cstart + csize, total);
-    uint d0     = lane * dpl;
-    uint o_sc   = (d0 >> 6u) * 9u;
-    uint o_word = o_sc + 1u + ((d0 & 63u) >> 3u);
-    bool hi     = (d0 & 32u) != 0u;
-    uint nib0   = d0 & 7u;
-    float qr[64];
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh)
-        [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) qr[hh * 8u + dd] = (dd < dpl) ? s_qr[hh * 256u + d0 + dd] : 0.0;
-    for (uint t = cstart + sg; t < cend; t += nsg) {
-        float kq[8], vq[8];
+    uint cend = min(cstart + csize, total);
+    uint kbase = k_layer_base + kvh * 36u;
+    uint vbase = v_layer_base + kvh * 36u;
+    uint vsc = (d >> 6u) * 9u;
+    uint vword = vsc + 1u + ((d & 63u) >> 3u);
+    bool vhi = (d & 32u) != 0u;
+    int vsh = int((d & 7u) * 4u);
+
+    float m_run[8], l_run[8], acc[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) { m_run[hh] = -1e30; l_run[hh] = 0.0; acc[hh] = 0.0; }
+
+    for (uint t0 = cstart; t0 < cend; t0 += 256u) {
+        uint n = min(256u, cend - t0);
+        uint t = t0 + d;
+        float sc[8];
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] = 0.0;
         if (t == pc.pos) {
-            [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) {
-                kq[dd] = (dd < dpl) ? s_k[d0 + dd] : 0.0;
-                vq[dd] = (dd < dpl) ? s_v[d0 + dd] : 0.0;
+            for (uint i = 0u; i < 64u; ++i) {
+                uint kq = (i >> 1u) * 8u + (i & 1u);
+                vec4 kk = vec4(s_k[kq], s_k[kq + 2u], s_k[kq + 4u], s_k[kq + 6u]);
+                [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] += dot(kk, s_qv4[hh * 64u + i]);
             }
-        } else {
-            uint kb = k_layer_base + t * 72u + kvh * 36u;
-            uint vb = v_layer_base + t * 72u + kvh * 36u;
-            vec2 ks2 = unpackHalf2x16(kv_u32[kb + o_sc]);
-            vec2 vs2 = unpackHalf2x16(kv_u32[vb + o_sc]);
-            float ks = hi ? ks2.y : ks2.x;
-            float vs = hi ? vs2.y : vs2.x;
-            uint kw = kv_u32[kb + o_word];
-            uint vw = kv_u32[vb + o_word];
-            [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) {
-                kq[dd] = 0.0;
-                vq[dd] = 0.0;
-                if (dd < dpl) {
-                    int sh = int((nib0 + dd) * 4u);
-                    kq[dd] = (float(bitfieldExtract(kw, sh, 4)) - 8.0) * ks;
-                    vq[dd] = (float(bitfieldExtract(vw, sh, 4)) - 8.0) * vs;
+        } else if (d < n) {
+            uint kb4 = (kbase >> 2u) + t * 18u;
+            uint kw9[36];
+            [[unroll]] for (uint i = 0u; i < 9u; ++i) {
+                uvec4 x = kv_u4[kb4 + i];
+                kw9[i * 4u] = x.x; kw9[i * 4u + 1u] = x.y; kw9[i * 4u + 2u] = x.z; kw9[i * 4u + 3u] = x.w;
+            }
+            [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                vec2 ks = unpackHalf2x16(kw9[b * 9u]);
+                [[unroll]] for (uint hf = 0u; hf < 2u; ++hf) {
+                    float pt[8];
+                    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) pt[hh] = 0.0;
+                    [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                        uint kw = kw9[b * 9u + 1u + hf * 4u + w];
+                        uint lo = kw & 0x0F0F0F0Fu, hi = (kw >> 4u) & 0x0F0F0F0Fu;
+                        vec4 k0 = vec4(float(lo & 255u), float((lo >> 8u) & 255u), float((lo >> 16u) & 255u), float(lo >> 24u)) - 8.0;
+                        vec4 k1 = vec4(float(hi & 255u), float((hi >> 8u) & 255u), float((hi >> 16u) & 255u), float(hi >> 24u)) - 8.0;
+                        uint qi = b * 16u + hf * 8u + w * 2u;
+                        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) pt[hh] += dot(k0, s_qv4[hh * 64u + qi]) + dot(k1, s_qv4[hh * 64u + qi + 1u]);
+                    }
+                    float kscale = (hf == 0u) ? ks.x : ks.y;
+                    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] += pt[hh] * kscale;
                 }
             }
         }
         [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
-            float part = 0.0;
-            [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) if (dd < dpl) part += qr[hh * 8u + dd] * kq[dd];
-            float score = subgroupAdd(part) * scale;
-            float new_max = max(m_max[hh], score);
-            float exp_old = exp(m_max[hh] - new_max);
-            float exp_cur = exp(score - new_max);
-            [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) if (dd < dpl) acc[hh * 8u + dd] = acc[hh * 8u + dd] * exp_old + exp_cur * vq[dd];
-            l_sum[hh] = l_sum[hh] * exp_old + exp_cur;
-            m_max[hh] = new_max;
+            sc[hh] = (d < n) ? sc[hh] * scale : -1e30;
+            float mx = subgroupMax(sc[hh]);
+            if (subgroupElect()) s_tm[sg * 8u + hh] = mx;
         }
-    }
-
-    // 6. Merge per-subgroup partials once (log-sum-exp merge), then thread d writes dim d
-    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
-        if (subgroupElect()) {
-            s_pm[sg] = m_max[hh];
-            s_pl[sg] = l_sum[hh];
-        }
-        [[unroll]] for (uint dd = 0u; dd < 8u; ++dd) if (dd < dpl) s_pacc[sg * 256u + d0 + dd] = acc[hh * 8u + dd];
         barrier();
-
-        float m_fin = -1e30;
-        for (uint s = 0u; s < nsg; ++s) m_fin = max(m_fin, s_pm[s]);
-        float num = 0.0;
-        float den = 0.0;
-        for (uint s = 0u; s < nsg; ++s) {
-            float w = exp(s_pm[s] - m_fin);
-            num += s_pacc[s * 256u + d] * w;
-            den += s_pl[s] * w;
+        float p[8];
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+            float mx = m_run[hh];
+            for (uint s = 0u; s < nsg; ++s) mx = max(mx, s_tm[s * 8u + hh]);
+            p[hh] = (d < n) ? exp(sc[hh] - mx) : 0.0;
+            float f = exp(m_run[hh] - mx);
+            l_run[hh] *= f;
+            acc[hh] *= f;
+            m_run[hh] = mx;
+            float ps = subgroupAdd(p[hh]);
+            if (subgroupElect()) s_ts[sg * 8u + hh] = ps;
         }
+        s_p4[d * 2u] = vec4(p[0], p[1], p[2], p[3]);
+        s_p4[d * 2u + 1u] = vec4(p[4], p[5], p[6], p[7]);
+        barrier();
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+            float ts = 0.0;
+            for (uint s = 0u; s < nsg; ++s) ts += s_ts[s * 8u + hh];
+            l_run[hh] += ts;
+        }
+        uint nq = (t0 + n == total) ? n - 1u : n;
+        uint j = 0u;
+        for (; j + 4u <= nq; j += 4u) {
+            float v[4];
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                uint row = vbase + (t0 + j + u) * 72u;
+                vec2 vs = unpackHalf2x16(kv_u32[row + vsc]);
+                v[u] = (float(bitfieldExtract(kv_u32[row + vword], vsh, 4)) - 8.0) * (vhi ? vs.y : vs.x);
+            }
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                vec4 pa = s_p4[(j + u) * 2u], pb = s_p4[(j + u) * 2u + 1u];
+                acc[0] += pa.x * v[u]; acc[1] += pa.y * v[u]; acc[2] += pa.z * v[u]; acc[3] += pa.w * v[u];
+                acc[4] += pb.x * v[u]; acc[5] += pb.y * v[u]; acc[6] += pb.z * v[u]; acc[7] += pb.w * v[u];
+            }
+        }
+        for (; j < n; ++j) {
+            float v;
+            if (j == nq) v = s_v[d];
+            else {
+                uint row = vbase + (t0 + j) * 72u;
+                vec2 vs = unpackHalf2x16(kv_u32[row + vsc]);
+                v = (float(bitfieldExtract(kv_u32[row + vword], vsh, 4)) - 8.0) * (vhi ? vs.y : vs.x);
+            }
+            vec4 pa = s_p4[j * 2u], pb = s_p4[j * 2u + 1u];
+            acc[0] += pa.x * v; acc[1] += pa.y * v; acc[2] += pa.z * v; acc[3] += pa.w * v;
+            acc[4] += pb.x * v; acc[5] += pb.y * v; acc[6] += pb.z * v; acc[7] += pb.w * v;
+        }
+        barrier();
+    }
 
     // Write this chunk's partial softmax state (unnormalized acc, m, l); merge kernel finishes it.
     // Empty chunks naturally write m=-1e30, l=0, acc=0 -> zero weight in the merge.
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
         uint slot = (kvh * 8u + hh) * 64u + gl_WorkGroupID.y;
-        part[slot * 256u + d] = num;
+        part[slot * 256u + d] = acc[hh];
         if (d == 0u) {
-            part[262144u + slot]         = m_fin;
-            part[262144u + 1024u + slot] = den;
+            part[262144u + slot] = m_run[hh];
+            part[262144u + 1024u + slot] = l_run[hh];
         }
-        barrier();
     }
 }
