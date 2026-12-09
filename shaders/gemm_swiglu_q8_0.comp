@@ -1,0 +1,51 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Zero-spill B_TILE=8 batched Fused SwiGLU Q8_0: Dispatch (ceil(M/4), ceil(B/8), 1)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer BufWg { uint wg[]; };
+layout(std430, binding = 1) readonly buffer BufWu { uint wu[]; };
+layout(std430, binding = 2) readonly buffer BufX  { float x[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, pad0, pad1, pad2;
+} pc;
+
+uint read_u8g(uint bo) { return (wg[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16g(uint bo) { return read_u8g(bo) | (read_u8g(bo + 1u) << 8u); }
+uint read_u8u(uint bo) { return (wu[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16u(uint bo) { return read_u8u(bo) | (read_u8u(bo + 1u) << 8u); }
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint b0  = gl_WorkGroupID.y * 8u;
+    if (row >= pc.M || b0 >= pc.B) return;
+    uint bn  = min(8u, pc.B - b0);
+    uint tid = gl_LocalInvocationID.x;
+    uint nb  = pc.K >> 5u;
+    uint row_base = row * nb * 34u;
+
+    float ag[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float au[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bo = row_base + ib * 34u;
+        float dg = unpackHalf2x16(read_u16g(bo)).x;
+        int qg = int(read_u8g(bo + 2u + tid)); if (qg >= 128) qg -= 256;
+        float vg = dg * float(qg);
+        float du = unpackHalf2x16(read_u16u(bo)).x;
+        int qu = int(read_u8u(bo + 2u + tid)); if (qu >= 128) qu -= 256;
+        float vu = du * float(qu);
+        uint xk = ib * 32u + tid;
+        for (uint t = 0u; t < bn; ++t) {
+            float xv = x[(b0 + t) * pc.x_stride + xk];
+            ag[t] += vg * xv;
+            au[t] += vu * xv;
+        }
+    }
+    for (uint t = 0u; t < bn; ++t) {
+        float tg = subgroupClusteredAdd(ag[t], 32u);
+        float tu = subgroupClusteredAdd(au[t], 32u);
+        if (tid == 0u) y[(b0 + t) * pc.y_stride + row] = (tg / (1.0 + exp(-tg))) * tu;
+    }
+}

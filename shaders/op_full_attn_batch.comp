@@ -1,0 +1,204 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Batched full attention for prefill, query-tiled + GQA-merged: Dispatch (2, ceil(B/8), 1).
+// One workgroup = one kv_head x 8 tokens x 8 Q-heads = 64 query rows; each dequantized K/V
+// position in LDS is shared by all 64 rows.
+//
+// Thread layout: 8 lanes per row group (s = t & 7), 32 row groups (t >> 3). A row group owns
+// TWO rows (2 consecutive tokens of one Q-head), so every V value read from LDS feeds 2 rows.
+//
+// Q.K in int8: q is quantized per 32-dim block (lane s owns block s) and dotted with the raw
+// Q4_64 nibbles of K via dotPacked4x8EXT (even/odd dims split by mask, same as quant_x_q8):
+//   score_part = dk * (dq * dot(q8, nib) - 8 * dq * sum(q8))
+// K stays packed in LDS (4 words + 1 scale per lane per position instead of 32 floats).
+// P.V stays fp32; lane s owns dims i*32 + s*4 + c (interleaved: bank-conflict-free LDS reads).
+//
+// Q4_64 KV layout per (layer, k/v, pos, kv_head): 4 blocks of 64 dims * 9 uint32 = 36 uint32 (144 bytes)
+//   Per full_attn layer: K[max_ctx * 2 * 36 uint32] followed by V[max_ctx * 2 * 36 uint32]
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
+layout(std430, binding = 1) readonly  buffer BufKV    { uint  kv_u32[]; };
+layout(std430, binding = 2) readonly  buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) writeonly buffer BufOut   { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint nb;          // tokens in this batch
+} pc;
+
+#define TQ 8u
+#define TK 16u
+#define NM 0x0F0F0F0Fu
+
+shared uvec4 s_kq[TK * 8u];   // [pos_in_tile * 8 + block32]: 32 K nibbles
+shared float s_kd[TK * 8u];   // matching K scale
+shared vec4  s_v[TK * 64u];   // [pos_in_tile * 64 + dim / 4]
+
+// RMSNorm + partial RoPE + 1/sqrt(256) scale for this lane's 32-dim block s, then int8 quantize.
+// Must be called in uniform control flow (clustered add + shuffle).
+void prep_q(uint btc, uint pos, uint qh, uint s, out uvec4 wa, out uvec4 wb, out float qd, out float qc) {
+    uint o = btc * 16384u + qh * 512u + s * 32u;
+    float v[32];
+    float ss = 0.0;
+    [[unroll]] for (uint j = 0u; j < 32u; ++j) { v[j] = qkv[o + j]; ss += v[j] * v[j]; }
+    float inv = inversesqrt(subgroupClusteredAdd(ss, 8u) / 256.0 + pc.rms_eps);
+    [[unroll]] for (uint j = 0u; j < 32u; ++j) v[j] *= inv * nw[pc.norm_off + s * 32u + j];
+    // RoPE pairs (j, j + 32) live in lanes 0 and 1 at the same j.
+    [[unroll]] for (uint j = 0u; j < 32u; ++j) {
+        float partner = subgroupShuffleXor(v[j], 1u);
+        if (s < 2u) {
+            float ang = float(pos) / pow(pc.rope_theta, float(2u * j) / 64.0);
+            float cs = cos(ang), sn = sin(ang);
+            v[j] = (s == 0u) ? v[j] * cs - partner * sn : partner * sn + v[j] * cs;
+        }
+    }
+    float amax = 0.0;
+    [[unroll]] for (uint j = 0u; j < 32u; ++j) { v[j] *= 0.0625; amax = max(amax, abs(v[j])); }
+    float d = amax / 127.0;
+    float id = amax > 0.0 ? 1.0 / d : 0.0;
+    int qs = 0;
+    uint w[8];
+    [[unroll]] for (uint g = 0u; g < 4u; ++g) {
+        ivec4 e = ivec4(round(vec4(v[g * 8u], v[g * 8u + 2u], v[g * 8u + 4u], v[g * 8u + 6u]) * id));
+        ivec4 u = ivec4(round(vec4(v[g * 8u + 1u], v[g * 8u + 3u], v[g * 8u + 5u], v[g * 8u + 7u]) * id));
+        qs += e.x + e.y + e.z + e.w + u.x + u.y + u.z + u.w;
+        w[g * 2u]      = uint(e.x & 0xFF) | (uint(e.y & 0xFF) << 8u) | (uint(e.z & 0xFF) << 16u) | (uint(e.w & 0xFF) << 24u);
+        w[g * 2u + 1u] = uint(u.x & 0xFF) | (uint(u.y & 0xFF) << 8u) | (uint(u.z & 0xFF) << 16u) | (uint(u.w & 0xFF) << 24u);
+    }
+    wa = uvec4(w[0], w[1], w[2], w[3]);
+    wb = uvec4(w[4], w[5], w[6], w[7]);
+    qd = d;
+    qc = 8.0 * d * float(qs);
+}
+
+int qk_dot(uvec4 wa, uvec4 wb, uvec4 kw) {
+    return dotPacked4x8EXT(int(wa.x), int(kw.x & NM)) + dotPacked4x8EXT(int(wa.y), int((kw.x >> 4u) & NM))
+         + dotPacked4x8EXT(int(wa.z), int(kw.y & NM)) + dotPacked4x8EXT(int(wa.w), int((kw.y >> 4u) & NM))
+         + dotPacked4x8EXT(int(wb.x), int(kw.z & NM)) + dotPacked4x8EXT(int(wb.y), int((kw.z >> 4u) & NM))
+         + dotPacked4x8EXT(int(wb.z), int(kw.w & NM)) + dotPacked4x8EXT(int(wb.w), int((kw.w >> 4u) & NM));
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint t   = gl_LocalInvocationID.x;
+    uint s   = t & 7u;
+    uint rg  = t >> 3u;
+    uint qh  = kvh * 8u + (rg & 7u);
+    uint bt0 = gl_WorkGroupID.y * TQ;
+    uint bta = bt0 + (rg >> 3u) * 2u, btb = bta + 1u;
+    bool va = bta < pc.nb, vb = btb < pc.nb;
+    uint bca = va ? bta : pc.nb - 1u;        // padding rows mirror the last token, never written
+    uint bcb = vb ? btb : pc.nb - 1u;
+    uint posa = pc.pos0 + bca, posb = pc.pos0 + bcb;
+    uint kend = pc.pos0 + min(bt0 + TQ, pc.nb) - 1u;   // last position any row in this tile needs
+
+    uvec4 qa0, qa1, qb0, qb1;
+    float qda, qca, qdb, qcb;
+    prep_q(bca, posa, qh, s, qa0, qa1, qda, qca);
+    prep_q(bcb, posb, qh, s, qb0, qb1, qdb, qcb);
+
+    vec4 acca[8], accb[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) { acca[i] = vec4(0.0); accb[i] = vec4(0.0); }
+    float ma = -1e30, la = 0.0, mb = -1e30, lb = 0.0;
+
+    uint k_layer_base = pc.kv_off;
+    uint v_layer_base = pc.kv_off + pc.max_ctx * 72u;
+
+    for (uint k0 = 0u; k0 <= kend; k0 += TK) {
+        // 1. Stage the tile: V dequantized to fp32 (1 word per thread), K copied packed (64 threads).
+        [[unroll]] for (uint vi = t; vi < TK * 32u; vi += 256u) {
+            uint ki = vi >> 5u, w = vi & 31u;   // TK * 32 V words
+            uint kp = k0 + ki;
+            vec4 lo = vec4(0.0), hi = vec4(0.0);
+            if (kp <= kend) {
+                uint bo = v_layer_base + kp * 72u + kvh * 36u + (w >> 3u) * 9u;
+                vec2 sc = unpackHalf2x16(kv_u32[bo]);
+                float scl = (((w & 7u) >> 2u) == 0u) ? sc.x : sc.y;
+                uint word = kv_u32[bo + 1u + (w & 7u)];
+                lo = (vec4(float(bitfieldExtract(word, 0, 4)),  float(bitfieldExtract(word, 4, 4)),
+                           float(bitfieldExtract(word, 8, 4)),  float(bitfieldExtract(word, 12, 4))) - 8.0) * scl;
+                hi = (vec4(float(bitfieldExtract(word, 16, 4)), float(bitfieldExtract(word, 20, 4)),
+                           float(bitfieldExtract(word, 24, 4)), float(bitfieldExtract(word, 28, 4))) - 8.0) * scl;
+            }
+            s_v[ki * 64u + w * 2u] = lo;
+            s_v[ki * 64u + w * 2u + 1u] = hi;
+        }
+        if (t < TK * 8u) {  // TK * 8 <= 256
+            uint ki = t >> 3u, b = t & 7u;
+            uint kp = k0 + ki;
+            uvec4 kw = uvec4(0u);
+            float kd = 0.0;                    // out-of-range positions score 0 and are masked below
+            if (kp <= kend) {
+                uint bo = k_layer_base + kp * 72u + kvh * 36u + (b >> 1u) * 9u;
+                vec2 sc = unpackHalf2x16(kv_u32[bo]);
+                kd = ((b & 1u) == 0u) ? sc.x : sc.y;
+                uint wo = bo + 1u + (b & 1u) * 4u;
+                kw = uvec4(kv_u32[wo], kv_u32[wo + 1u], kv_u32[wo + 2u], kv_u32[wo + 3u]);
+            }
+            s_kq[t] = kw;
+            s_kd[t] = kd;
+        }
+        barrier();
+
+        // 2. Scores for both rows, then one online-softmax rescale per tile.
+        float sa[TK], sb[TK];
+        float mna = ma, mnb = mb;
+        [[unroll]] for (uint ki = 0u; ki < TK; ++ki) {
+            uvec4 kw = s_kq[ki * 8u + s];
+            float kd = s_kd[ki * 8u + s];
+            sa[ki] = subgroupClusteredAdd(kd * (qda * float(qk_dot(qa0, qa1, kw)) - qca), 8u);
+            sb[ki] = subgroupClusteredAdd(kd * (qdb * float(qk_dot(qb0, qb1, kw)) - qcb), 8u);
+            if (k0 + ki <= posa) mna = max(mna, sa[ki]);
+            if (k0 + ki <= posb) mnb = max(mnb, sb[ki]);
+        }
+        float ca = exp(ma - mna), cb = exp(mb - mnb);
+        la *= ca; lb *= cb;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) { acca[i] *= ca; accb[i] *= cb; }
+        [[unroll]] for (uint ki = 0u; ki < TK; ++ki) {
+            float pa = (k0 + ki <= posa) ? exp(sa[ki] - mna) : 0.0;
+            float pb = (k0 + ki <= posb) ? exp(sb[ki] - mnb) : 0.0;
+            la += pa; lb += pb;
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                vec4 vv = s_v[ki * 64u + i * 8u + s];
+                acca[i] += pa * vv;
+                accb[i] += pb * vv;
+            }
+        }
+        ma = mna; mb = mnb;
+        barrier();
+    }
+
+    // 3. Normalize, gate, write.
+    if (va) {
+        float inv_l = 1.0 / la;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint dim = i * 32u + s * 4u + c;
+                float g = qkv[bca * 16384u + qh * 512u + 256u + dim];
+                outv[bta * 4096u + qh * 256u + dim] = acca[i][c] * inv_l * (1.0 / (1.0 + exp(-g)));
+            }
+        }
+    }
+    if (vb) {
+        float inv_l = 1.0 / lb;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                uint dim = i * 32u + s * 4u + c;
+                float g = qkv[bcb * 16384u + qh * 512u + 256u + dim];
+                outv[btb * 4096u + qh * 256u + dim] = accb[i][c] * inv_l * (1.0 / (1.0 + exp(-g)));
+            }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Split-K pass 2 of decode full attention: merge per-chunk partial softmax states.
+// Dispatch (16, 1, 1): one workgroup per Q-head, 256 threads (1 per head_dim).
+// Reads S partials (m, l, acc[256]) written by op_full_attn pass 1, applies the
+// log-sum-exp merge across chunks, applies the output sigmoid gate, writes final out.
+//
+// Partials layout (floats, SPLIT_MAX = 32 compile-time):
+//   acc[(h * 32 + y) * 256 + dim]   -- 16*32*256 = 131072 floats
+//   m[131072 + (h * 32 + y)]        -- 512 floats
+//   l[131072 + 512 + (h * 32 + y)]  -- 512 floats
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
+layout(std430, binding = 1) readonly  buffer BufPart  { float part[]; };
+layout(std430, binding = 2) readonly  buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) writeonly buffer BufOut   { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint nsplit;
+} pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;   // 0..15
+    uint d = gl_LocalInvocationID.x;
+
+    float m_fin = -1e30;
+    for (uint y = 0u; y < pc.nsplit; ++y) {
+        m_fin = max(m_fin, part[131072u + h * 32u + y]);
+    }
+    float num = 0.0;
+    float den = 0.0;
+    for (uint y = 0u; y < pc.nsplit; ++y) {
+        uint slot = h * 32u + y;
+        float m_y = part[131072u + slot];
+        float w = exp(m_y - m_fin);
+        num += part[slot * 256u + d] * w;
+        den += part[131072u + 512u + slot] * w;
+    }
+
+    float gv = qkv[h * 512u + 256u + d];
+    float o = (num / den) * (1.0 / (1.0 + exp(-gv)));
+    outv[h * 256u + d] = o;
+}

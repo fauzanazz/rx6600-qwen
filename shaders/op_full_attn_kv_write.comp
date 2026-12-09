@@ -1,0 +1,91 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Pass 0 of batched full attention: Dispatch (2, B, 1) -> writes Q4_64 K & V for all B tokens in parallel!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer BufKV    { uint  kv_u32[]; };
+layout(std430, binding = 2) readonly  buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) writeonly buffer BufDummy { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+} pc;
+
+shared float s_k[256];
+shared float s_sub[8];
+shared float s_abs[256];
+shared uint  s_q4[256];
+shared float s_sc[8];
+
+float wg_sum(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) s_sub[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_sub[s];
+    return tot;
+}
+
+void write_q4_64(uint dst_u32, uint d, float val) {
+    uint b32 = d >> 5u;
+    uint l   = d & 31u;
+    s_abs[d] = abs(val);
+    barrier();
+    if (l == 0u) {
+        float am = 0.0;
+        uint base = b32 * 32u;
+        for (uint i = 0u; i < 32u; ++i) am = max(am, s_abs[base + i]);
+        s_sc[b32] = am / 7.0;
+    }
+    barrier();
+    float sc = s_sc[b32];
+    float isc = (sc > 0.0) ? (1.0 / sc) : 0.0;
+    s_q4[d] = uint(clamp(int(round(val * isc)) + 8, 0, 15));
+    barrier();
+    if (d < 4u) kv_u32[dst_u32 + d * 9u] = packHalf2x16(vec2(s_sc[d * 2u], s_sc[d * 2u + 1u]));
+    if (d < 32u) {
+        uint blk64 = d >> 3u, w_idx = d & 7u, src0 = blk64 * 64u + w_idx * 8u, packed = 0u;
+        for (uint k = 0u; k < 8u; ++k) packed |= (s_q4[src0 + k] << (k * 4u));
+        kv_u32[dst_u32 + blk64 * 9u + 1u + w_idx] = packed;
+    }
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x; // 0..1
+    uint bt  = gl_WorkGroupID.y; // 0..B-1
+    uint d   = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + bt;
+    uint base = bt * 16384u;
+
+    float kv = qkv[base + pc.k_off + kvh * 256u + d];
+    float vv = qkv[base + pc.v_off + kvh * 256u + d];
+
+    float k_inv = inversesqrt(wg_sum(kv * kv) / 256.0 + pc.rms_eps);
+    s_k[d] = kv * k_inv * nw[pc.norm_off + 256u + d];
+    barrier();
+
+    float k_rot = s_k[d];
+    if (d < 32u) {
+        float ang = float(pos) / pow(pc.rope_theta, float(2u * d) / 64.0);
+        k_rot = s_k[d] * cos(ang) - s_k[d + 32u] * sin(ang);
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float ang = float(pos) / pow(pc.rope_theta, float(2u * p) / 64.0);
+        k_rot = s_k[p] * sin(ang) + s_k[d] * cos(ang);
+    }
+    barrier();
+
+    uint k_layer_base = pc.kv_off;
+    uint v_layer_base = pc.kv_off + pc.max_ctx * 72u;
+    write_q4_64(k_layer_base + pos * 72u + kvh * 36u, d, k_rot);
+    barrier();
+    write_q4_64(v_layer_base + pos * 72u + kvh * 36u, d, vv);
+}

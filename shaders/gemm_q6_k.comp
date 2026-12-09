@@ -1,0 +1,58 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Zero-spill B_TILE=8 batched GEMM for Q6_K: Dispatch (ceil(M/4), ceil(B/8), 1)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_bytes, pad;
+} pc;
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+int  read_i8(uint bo) { int v = int(read_u8(bo)); return (v >= 128) ? (v - 256) : v; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint b0  = gl_WorkGroupID.y * 8u;
+    if (row >= pc.M || b0 >= pc.B) return;
+    uint bn  = min(8u, pc.B - b0);
+    uint tid = gl_LocalInvocationID.x;
+    uint nb  = pc.K >> 8u;
+    uint row_base = pc.w_off_bytes + row * nb * 210u;
+
+    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bo = row_base + ib * 210u;
+        float d = unpackHalf2x16(read_u16(bo + 208u)).x;
+        for (uint half_i = 0u; half_i < 2u; ++half_i) {
+            uint ql_off = bo + half_i * 64u;
+            uint qh_off = bo + 128u + half_i * 32u;
+            uint sc_off = bo + 192u + half_i * 8u;
+            uint ql0 = read_u8(ql_off + tid);
+            uint ql1 = read_u8(ql_off + 32u + tid);
+            uint qh  = read_u8(qh_off + tid);
+            uint is  = tid >> 4u;
+            float w1 = d * float(read_i8(sc_off + is + 0u)) * float(int((ql0 & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32);
+            float w2 = d * float(read_i8(sc_off + is + 2u)) * float(int((ql1 & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+            float w3 = d * float(read_i8(sc_off + is + 4u)) * float(int((ql0 >> 4u)  | (((qh >> 4u) & 3u) << 4u)) - 32);
+            float w4 = d * float(read_i8(sc_off + is + 6u)) * float(int((ql1 >> 4u)  | (((qh >> 6u) & 3u) << 4u)) - 32);
+            uint x0 = ib * 256u + half_i * 128u + tid;
+            for (uint t = 0u; t < bn; ++t) {
+                uint xb = (b0 + t) * pc.x_stride + x0;
+                acc[t] += w1 * x[xb + 0u] + w2 * x[xb + 32u] + w3 * x[xb + 64u] + w4 * x[xb + 96u];
+            }
+        }
+    }
+    for (uint t = 0u; t < bn; ++t) {
+        float tot = subgroupClusteredAdd(acc[t], 32u);
+        if (tid == 0u) {
+            uint yi = (b0 + t) * pc.y_stride + row;
+            if (pc.add_mode != 0u) y[yi] += tot;
+            else y[yi] = tot;
+        }
+    }
+}

@@ -1,0 +1,38 @@
+#version 460
+// Batched causal depthwise conv1d + SiLU over B tokens in 1 dispatch!
+// Keeps v0, v1, v2 in registers across all B tokens -> 1 global state read + 1 global state write.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufW   { float cw[]; };
+layout(std430, binding = 1)           buffer BufSt  { float st[]; };
+layout(std430, binding = 2) readonly  buffer BufIn  { float qkv[]; };
+layout(std430, binding = 3) writeonly buffer BufOut { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint cdim;
+    uint w_off;
+    uint st_off;
+    uint B;
+    uint in_stride;  // floats per token in qkv (16384)
+    uint out_stride; // floats per token in outv (16384)
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.cdim) return;
+    uint wb = pc.w_off + c * 4u;
+    float w0 = cw[wb + 0u], w1 = cw[wb + 1u], w2 = cw[wb + 2u], w3 = cw[wb + 3u];
+    uint s0 = pc.st_off + 0u * pc.cdim + c;
+    uint s1 = pc.st_off + 1u * pc.cdim + c;
+    uint s2 = pc.st_off + 2u * pc.cdim + c;
+    float v0 = st[s0], v1 = st[s1], v2 = st[s2];
+    for (uint b = 0u; b < pc.B; ++b) {
+        float v3 = qkv[b * pc.in_stride + c];
+        float acc = w0 * v0 + w1 * v1 + w2 * v2 + w3 * v3;
+        outv[b * pc.out_stride + c] = acc / (1.0 + exp(-acc));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
+    st[s0] = v0;
+    st[s1] = v1;
+    st[s2] = v2;
+}

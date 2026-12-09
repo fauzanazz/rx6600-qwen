@@ -1,0 +1,101 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Int8 tiled GEMM for 4.5-bpw Q4_64 weights x int8 activations (quant_x_q8): Dispatch (ceil(M/64), ceil(B/64), 1).
+// 256 threads, 64 rows x 64 tokens per workgroup; thread owns rows ty+16i and tokens tx+16j (bank-conflict-free).
+// Weight nibbles n (0..15, value n-8) go into int8 lanes as-is: lo word = even k, hi word = odd k of each 8-group,
+// the X quantizer packs the same order. Per 32-block: y += dw * (dx * dot(n, q) - 8 * dx * sum(q)).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufQ { uint xq[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_u32, ds_off;
+} pc;
+
+// One Q4_64 block (64 k = two 32-k halves h) per iteration.
+shared uvec4 sW[64][4];   // [h*2 + {0,1}]: 8 int8x4 words per row per half
+shared vec2  sWd[64];     // (d_h0, d_h1)
+shared uvec4 sX[64][5];   // [h*2 + {0,1}], [4] = padding: row stride 20 words -> conflict-free b128 reads
+shared vec4  sXd[64];     // (d, d*sum q) for h0, then h1
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint lid = ty * 16u + tx;
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint n0 = gl_WorkGroupID.y * 64u;
+    uint nb = pc.K >> 6u;    // Q4_64 blocks per row
+    uint nb32 = pc.K >> 5u;  // activation blocks per row (2 per Q4_64 block)
+
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+
+    uint ml = lid >> 2u;
+    uint g  = lid & 3u;
+    uint grow = m0 + ml;
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        // 1. W tile: 64 rows x 64 k, two uints (8 nibbles each, one per half) per thread
+        uint qw0 = 0u, qw1 = 0u;
+        if (grow < pc.M) {
+            uint bo = pc.w_off_u32 + (grow * nb + ib) * 9u;
+            qw0 = w[bo + 1u + g];
+            qw1 = w[bo + 5u + g];
+            if (g == 0u) sWd[ml] = unpackHalf2x16(w[bo]);
+        } else if (g == 0u) sWd[ml] = vec2(0.0);
+        sW[ml][g >> 1u][(g & 1u) * 2u]           = qw0 & 0x0F0F0F0Fu;          // even k
+        sW[ml][g >> 1u][(g & 1u) * 2u + 1u]      = (qw0 >> 4u) & 0x0F0F0F0Fu;  // odd k
+        sW[ml][2u + (g >> 1u)][(g & 1u) * 2u]      = qw1 & 0x0F0F0F0Fu;
+        sW[ml][2u + (g >> 1u)][(g & 1u) * 2u + 1u] = (qw1 >> 4u) & 0x0F0F0F0Fu;
+
+        // 2. X tile: 64 tokens x 16 words (two 32-blocks are contiguous), 4 per thread (coalesced)
+        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+            uint idx = lid + e * 256u;
+            uint t = idx >> 4u, wi = idx & 15u;
+            uint gn = n0 + t;
+            sX[t][wi >> 2u][wi & 3u] = (gn < pc.B) ? xq[(gn * nb32 + 2u * ib) * 8u + wi] : 0u;
+        }
+        if (lid < 64u) {
+            uint gn = n0 + lid;
+            uint so = pc.ds_off + 2u * (gn * nb32 + 2u * ib);
+            sXd[lid] = (gn < pc.B) ? uintBitsToFloat(uvec4(xq[so], xq[so + 1u], xq[so + 2u], xq[so + 3u])) : vec4(0.0);
+        }
+        barrier();
+
+        // 3. 4x4 outputs, 8 dot4 each
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+        uvec4 xa[4], xb[4]; vec2 xd[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            xa[j] = sX[tx + 16u * j][2u * h]; xb[j] = sX[tx + 16u * j][2u * h + 1u];
+            vec4 dd = sXd[tx + 16u * j]; xd[j] = (h == 0u) ? dd.xy : dd.zw;
+        }
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+            uvec4 wa = sW[ty + 16u * i][2u * h], wb = sW[ty + 16u * i][2u * h + 1u];
+            float wd = (h == 0u) ? sWd[ty + 16u * i].x : sWd[ty + 16u * i].y;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                int s = dotPacked4x8EXT(int(wa.x), int(xa[j].x)) + dotPacked4x8EXT(int(wa.y), int(xa[j].y))
+                      + dotPacked4x8EXT(int(wa.z), int(xa[j].z)) + dotPacked4x8EXT(int(wa.w), int(xa[j].w))
+                      + dotPacked4x8EXT(int(wb.x), int(xb[j].x)) + dotPacked4x8EXT(int(wb.y), int(xb[j].y))
+                      + dotPacked4x8EXT(int(wb.z), int(xb[j].z)) + dotPacked4x8EXT(int(wb.w), int(xb[j].w));
+                acc[i][j] += wd * (xd[j].x * float(s) - 8.0 * xd[j].y);
+            }
+        }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint r = m0 + ty + 16u * i;
+        if (r >= pc.M) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint c = n0 + tx + 16u * j;
+            if (c >= pc.B) continue;
+            uint yi = c * pc.y_stride + r;
+            if (pc.add_mode != 0u) y[yi] += acc[i][j];
+            else y[yi] = acc[i][j];
+        }
+    }
+}

@@ -1,0 +1,63 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint w_off_bytes;
+    float scale;
+    uint add_mode;
+} pc;
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+
+void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
+    if (j < 4u) {
+        d = read_u8(sc_base + j) & 63u;
+        m = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        d = (read_u8(sc_base + j + 4u) & 0xFu) | ((read_u8(sc_base + j - 4u) >> 6u) << 4u);
+        m = (read_u8(sc_base + j + 4u) >> 4u)  | ((read_u8(sc_base + j)      >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x; // 0..31 -> contiguous across 32-elem sub-block!
+    uint nb = pc.K >> 8u;
+    uint row_base = pc.w_off_bytes + row * nb * 176u;
+
+    float sum = 0.0;
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bo = row_base + ib * 176u;
+        vec2 dm = unpackHalf2x16(w[bo >> 2u]); // 176 is 4-byte aligned!
+        uint qh_byte = read_u8(bo + 16u + tid);
+        uint xblk = ib * 256u;
+
+        for (uint c = 0u; c < 4u; ++c) {
+            uint sc1, m1, sc2, m2;
+            get_scale_min_k4(c * 2u,      bo + 4u, sc1, m1);
+            get_scale_min_k4(c * 2u + 1u, bo + 4u, sc2, m2);
+            uint ql_byte = read_u8(bo + 48u + c * 32u + tid);
+            float v1 = x[xblk + c * 64u + tid];
+            float v2 = x[xblk + c * 64u + 32u + tid];
+            uint q1 = (ql_byte & 0xFu) + (((qh_byte >> (c * 2u))      & 1u) << 4u);
+            uint q2 = (ql_byte >> 4u)  + (((qh_byte >> (c * 2u + 1u)) & 1u) << 4u);
+            sum += (dm.x * float(sc1) * float(q1) - dm.y * float(m1)) * v1
+                 + (dm.x * float(sc2) * float(q2) - dm.y * float(m2)) * v2;
+        }
+    }
+
+    float tot = subgroupClusteredAdd(sum, 32u) * pc.scale;
+    if (tid == 0u) {
+        if (pc.add_mode != 0u) y[row] += tot;
+        else y[row] = tot;
+    }
+}

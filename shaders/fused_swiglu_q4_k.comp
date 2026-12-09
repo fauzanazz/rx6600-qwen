@@ -1,0 +1,75 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufWg { uint wg[]; };
+layout(std430, binding = 1) readonly buffer BufWu { uint wu[]; };
+layout(std430, binding = 2) readonly buffer BufX  { float x[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint wg_off;
+    uint wu_off;
+    uint y_off;
+} pc;
+
+uint rg_u8(uint bo) { return (wg[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint ru_u8(uint bo) { return (wu[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+
+void get_sm_g(uint sc_off, uint j, out uint sc, out uint mn) {
+    if (j < 4u) { sc = rg_u8(sc_off + j) & 63u; mn = rg_u8(sc_off + j + 4u) & 63u; }
+    else {
+        sc = (rg_u8(sc_off + j + 4u) & 0xFu) | ((rg_u8(sc_off + j - 4u) >> 6u) << 4u);
+        mn = (rg_u8(sc_off + j + 4u) >> 4u)  | ((rg_u8(sc_off + j)      >> 6u) << 4u);
+    }
+}
+void get_sm_u(uint sc_off, uint j, out uint sc, out uint mn) {
+    if (j < 4u) { sc = ru_u8(sc_off + j) & 63u; mn = ru_u8(sc_off + j + 4u) & 63u; }
+    else {
+        sc = (ru_u8(sc_off + j + 4u) & 0xFu) | ((ru_u8(sc_off + j - 4u) >> 6u) << 4u);
+        mn = (ru_u8(sc_off + j + 4u) >> 4u)  | ((ru_u8(sc_off + j)      >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 8u;
+    uint g_row = pc.wg_off + row * nb * 144u;
+    uint u_row = pc.wu_off + row * nb * 144u;
+
+    float sum_g = 0.0, sum_u = 0.0;
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bog = g_row + ib * 144u;
+        uint bou = u_row + ib * 144u;
+        vec2 dmg = unpackHalf2x16(wg[bog >> 2u]);
+        vec2 dmu = unpackHalf2x16(wu[bou >> 2u]);
+        uint xblk = ib * 256u;
+
+        for (uint c = 0u; c < 4u; ++c) {
+            uint sc1g, m1g, sc2g, m2g, sc1u, m1u, sc2u, m2u;
+            get_sm_g(bog + 4u, c * 2u,      sc1g, m1g);
+            get_sm_g(bog + 4u, c * 2u + 1u, sc2g, m2g);
+            get_sm_u(bou + 4u, c * 2u,      sc1u, m1u);
+            get_sm_u(bou + 4u, c * 2u + 1u, sc2u, m2u);
+            uint bg = rg_u8(bog + 16u + c * 32u + tid);
+            uint bu = ru_u8(bou + 16u + c * 32u + tid);
+            float v1 = x[xblk + c * 64u + tid];
+            float v2 = x[xblk + c * 64u + 32u + tid];
+            sum_g += (dmg.x * float(sc1g) * float(bg & 0xFu) - dmg.y * float(m1g)) * v1
+                   + (dmg.x * float(sc2g) * float(bg >> 4u)  - dmg.y * float(m2g)) * v2;
+            sum_u += (dmu.x * float(sc1u) * float(bu & 0xFu) - dmu.y * float(m1u)) * v1
+                   + (dmu.x * float(sc2u) * float(bu >> 4u)  - dmu.y * float(m2u)) * v2;
+        }
+    }
+
+    float tg = subgroupAdd(sum_g);
+    float tu = subgroupAdd(sum_u);
+    if (tid == 0u) {
+        y[pc.y_off + row] = (tg / (1.0 + exp(-tg))) * tu;
+    }
+}

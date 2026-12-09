@@ -1,0 +1,131 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Register-blocked batched GEMM for Q8_0: Dispatch (ceil(M/64), ceil(B/8), 1)
+// Workgroup 32x4 = 128 threads = 16 row-groups x 8 lanes. Each lane covers FOUR rows
+// (scalar registers, constant-unrolled) and 4 consecutive k per block, so every
+// x float4 load feeds 4 rows x 4 k = 16 FMAs. Reduction width 8 lanes.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_bytes, pad;
+} pc;
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+
+float dequant_q8(uint bo, float d) {
+    int q = int(read_u8(bo));
+    if (q >= 128) q -= 256;
+    return d * float(q);
+}
+
+void main() {
+    uint lxr  = gl_LocalInvocationID.x;   // 0..31
+    uint lane = lxr & 7u;                 // 0..7  reduction lane
+    uint rg   = lxr >> 3u;                // 0..3  row group within x-dimension
+    // 64 rows per workgroup: 16 (y,rg) row-groups x 4 rows each
+    uint row0 = gl_WorkGroupID.x * 64u + (gl_LocalInvocationID.y * 4u + rg) * 4u;
+    uint b0   = gl_WorkGroupID.y * 8u;
+    if (b0 >= pc.B) return;
+    uint bn   = min(8u, pc.B - b0);
+    uint nb   = pc.K >> 5u;
+
+    // 4 rows x 8 tokens, scalar registers (fully unrolled everywhere)
+    float a00=0.,a01=0.,a02=0.,a03=0.,a04=0.,a05=0.,a06=0.,a07=0.;
+    float a10=0.,a11=0.,a12=0.,a13=0.,a14=0.,a15=0.,a16=0.,a17=0.;
+    float a20=0.,a21=0.,a22=0.,a23=0.,a24=0.,a25=0.,a26=0.,a27=0.;
+    float a30=0.,a31=0.,a32=0.,a33=0.,a34=0.,a35=0.,a36=0.,a37=0.;
+
+    bool rows_ok = row0 < pc.M;
+    if (rows_ok) {
+        uint rb0 = pc.w_off_bytes + (row0 + 0u) * nb * 34u;
+        uint rb1 = pc.w_off_bytes + (row0 + 1u) * nb * 34u;
+        uint rb2 = pc.w_off_bytes + (row0 + 2u) * nb * 34u;
+        uint rb3 = pc.w_off_bytes + (row0 + 3u) * nb * 34u;
+        for (uint ib = 0u; ib < nb; ++ib) {
+            uint qb0 = rb0 + ib * 34u;
+            uint qb1 = rb1 + ib * 34u;
+            uint qb2 = rb2 + ib * 34u;
+            uint qb3 = rb3 + ib * 34u;
+            float d0 = unpackHalf2x16(read_u16(qb0)).x;
+            float d1 = unpackHalf2x16(read_u16(qb1)).x;
+            float d2 = unpackHalf2x16(read_u16(qb2)).x;
+            float d3 = unpackHalf2x16(read_u16(qb3)).x;
+            uint q0b = qb0 + 2u + lane * 4u;
+            uint q1b = qb1 + 2u + lane * 4u;
+            uint q2b = qb2 + 2u + lane * 4u;
+            uint q3b = qb3 + 2u + lane * 4u;
+            // row r, k lane*4+j
+            float w00 = dequant_q8(q0b,      d0), w01 = dequant_q8(q0b + 1u, d0), w02 = dequant_q8(q0b + 2u, d0), w03 = dequant_q8(q0b + 3u, d0);
+            float w10 = dequant_q8(q1b,      d1), w11 = dequant_q8(q1b + 1u, d1), w12 = dequant_q8(q1b + 2u, d1), w13 = dequant_q8(q1b + 3u, d1);
+            float w20 = dequant_q8(q2b,      d2), w21 = dequant_q8(q2b + 1u, d2), w22 = dequant_q8(q2b + 2u, d2), w23 = dequant_q8(q2b + 3u, d2);
+            float w30 = dequant_q8(q3b,      d3), w31 = dequant_q8(q3b + 1u, d3), w32 = dequant_q8(q3b + 2u, d3), w33 = dequant_q8(q3b + 3u, d3);
+            uint xk = ib * 32u + lane * 4u;
+            for (uint t = 0u; t < bn; ++t) {
+                uint xb = (b0 + t) * pc.x_stride + xk;
+                float x0 = x[xb], x1 = x[xb + 1u], x2 = x[xb + 2u], x3 = x[xb + 3u];
+                if (t == 0u) {
+                    a00 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a10 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a20 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a30 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 1u) {
+                    a01 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a11 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a21 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a31 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 2u) {
+                    a02 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a12 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a22 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a32 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 3u) {
+                    a03 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a13 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a23 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a33 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 4u) {
+                    a04 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a14 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a24 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a34 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 5u) {
+                    a05 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a15 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a25 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a35 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else if (t == 6u) {
+                    a06 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a16 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a26 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a36 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                } else {
+                    a07 += w00*x0 + w01*x1 + w02*x2 + w03*x3;
+                    a17 += w10*x0 + w11*x1 + w12*x2 + w13*x3;
+                    a27 += w20*x0 + w21*x1 + w22*x2 + w23*x3;
+                    a37 += w30*x0 + w31*x1 + w32*x2 + w33*x3;
+                }
+            }
+        }
+    }
+
+    // reduce each row within the 8-lane cluster, write lane 0
+    #define REDUCE_WRITE(AA, TT, RR) \
+        { float tot = subgroupClusteredAdd(AA, 8u); \
+          if (lane == 0u && rows_ok && (row0 + RR) < pc.M) { \
+              uint yi = (b0 + TT) * pc.y_stride + (row0 + RR); \
+              if (pc.add_mode != 0u) y[yi] += tot; else y[yi] = tot; } }
+    for (uint t = 0u; t < bn; ++t) {
+        if (t == 0u) { REDUCE_WRITE(a00, 0u, 0u) REDUCE_WRITE(a10, 0u, 1u) REDUCE_WRITE(a20, 0u, 2u) REDUCE_WRITE(a30, 0u, 3u) }
+        if (t == 1u) { REDUCE_WRITE(a01, 1u, 0u) REDUCE_WRITE(a11, 1u, 1u) REDUCE_WRITE(a21, 1u, 2u) REDUCE_WRITE(a31, 1u, 3u) }
+        if (t == 2u) { REDUCE_WRITE(a02, 2u, 0u) REDUCE_WRITE(a12, 2u, 1u) REDUCE_WRITE(a22, 2u, 2u) REDUCE_WRITE(a32, 2u, 3u) }
+        if (t == 3u) { REDUCE_WRITE(a03, 3u, 0u) REDUCE_WRITE(a13, 3u, 1u) REDUCE_WRITE(a23, 3u, 2u) REDUCE_WRITE(a33, 3u, 3u) }
+        if (t == 4u) { REDUCE_WRITE(a04, 4u, 0u) REDUCE_WRITE(a14, 4u, 1u) REDUCE_WRITE(a24, 4u, 2u) REDUCE_WRITE(a34, 4u, 3u) }
+        if (t == 5u) { REDUCE_WRITE(a05, 5u, 0u) REDUCE_WRITE(a15, 5u, 1u) REDUCE_WRITE(a25, 5u, 2u) REDUCE_WRITE(a35, 5u, 3u) }
+        if (t == 6u) { REDUCE_WRITE(a06, 6u, 0u) REDUCE_WRITE(a16, 6u, 1u) REDUCE_WRITE(a26, 6u, 2u) REDUCE_WRITE(a36, 6u, 3u) }
+        if (t == 7u) { REDUCE_WRITE(a07, 7u, 0u) REDUCE_WRITE(a17, 7u, 1u) REDUCE_WRITE(a27, 7u, 2u) REDUCE_WRITE(a37, 7u, 3u) }
+    }
+}

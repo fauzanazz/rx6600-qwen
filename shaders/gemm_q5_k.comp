@@ -1,0 +1,65 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Zero-spill B_TILE=8 batched GEMM for Q5_K: Dispatch (ceil(M/4), ceil(B/8), 1)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_bytes, pad;
+} pc;
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
+    if (j < 4u) {
+        d = read_u8(sc_base + j) & 63u;
+        m = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        d = (read_u8(sc_base + j + 4u) & 0xFu) | ((read_u8(sc_base + j - 4u) >> 6u) << 4u);
+        m = (read_u8(sc_base + j + 4u) >> 4u)  | ((read_u8(sc_base + j) >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint b0  = gl_WorkGroupID.y * 8u;
+    if (row >= pc.M || b0 >= pc.B) return;
+    uint bn  = min(8u, pc.B - b0);
+    uint tid = gl_LocalInvocationID.x;
+    uint nb  = pc.K >> 8u;
+    uint row_base = pc.w_off_bytes + row * nb * 176u;
+
+    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bo = row_base + ib * 176u;
+        vec2 dm = unpackHalf2x16(w[bo >> 2u]);
+        uint qh_byte = read_u8(bo + 16u + tid);
+        uint xblk = ib * 256u;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint sc1, mn1, sc2, mn2;
+            get_scale_min_k4(c * 2u,      bo + 4u, sc1, mn1);
+            get_scale_min_k4(c * 2u + 1u, bo + 4u, sc2, mn2);
+            uint qb = read_u8(bo + 48u + c * 32u + tid);
+            uint h1 = ((qh_byte >> (c * 2u))      & 1u) << 4u;
+            uint h2 = ((qh_byte >> (c * 2u + 1u)) & 1u) << 4u;
+            float w1 = dm.x * float(sc1) * float((qb & 0xFu) | h1) - dm.y * float(mn1);
+            float w2 = dm.x * float(sc2) * float((qb >> 4u)  | h2) - dm.y * float(mn2);
+            uint x1 = xblk + c * 64u + tid;
+            uint x2 = x1 + 32u;
+            for (uint t = 0u; t < bn; ++t) {
+                uint xb = (b0 + t) * pc.x_stride;
+                acc[t] += w1 * x[xb + x1] + w2 * x[xb + x2];
+            }
+        }
+    }
+    for (uint t = 0u; t < bn; ++t) {
+        float tot = subgroupClusteredAdd(acc[t], 32u);
+        if (tid == 0u) {
+            uint yi = (b0 + t) * pc.y_stride + row;
+            if (pc.add_mode != 0u) y[yi] += tot;
+            else y[yi] = tot;
+        }
+    }
+}

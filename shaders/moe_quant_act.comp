@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Quantizes the routed SwiGLU output (mid_exp, rows bt*8+k of length I) to int8 per 32-k block
+// for the int8 down kernels. Dispatch (B * 8, 1, 1), 128 threads; each thread packs 4 consecutive k.
+// Writes into the moe scratch after the moe_prep_q8 regions (uint offsets):
+//   A0 = 256 + 512*B + B*H/4 + B*H/32
+//   aq[B*8*I/4] at A0 | ad[B*8*I/32] (f32 scale) | as[B*8*I/32] (f32 scale * sum(q), for Q4_K mins)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufAct { float act[]; };
+layout(std430, binding = 1) buffer BufMoe          { uint moe[]; };
+
+layout(push_constant) uniform PC { uint I, H, B; } pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint a0 = 256u + 512u * pc.B + pc.B * (pc.H >> 2u) + pc.B * (pc.H >> 5u);
+    uint ad_off = a0 + pc.B * 8u * (pc.I >> 2u);
+    uint as_off = ad_off + pc.B * 8u * (pc.I >> 5u);
+    for (uint g = gl_LocalInvocationID.x; g < (pc.I >> 2u); g += 128u) {   // uniform trip count
+        uint b = row * pc.I + g * 4u;
+        vec4 v = vec4(act[b], act[b + 1u], act[b + 2u], act[b + 3u]);
+        vec4 a = abs(v);
+        float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+        float d = amax / 127.0;
+        ivec4 q = ivec4(round(v * (amax > 0.0 ? 1.0 / d : 0.0)));
+        int qs = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 8u);
+        moe[a0 + row * (pc.I >> 2u) + g] = uint(q.x & 0xFF) | (uint(q.y & 0xFF) << 8u) | (uint(q.z & 0xFF) << 16u) | (uint(q.w & 0xFF) << 24u);
+        if ((g & 7u) == 0u) {
+            uint blk = row * (pc.I >> 5u) + (g >> 3u);
+            moe[ad_off + blk] = floatBitsToUint(d);
+            moe[as_off + blk] = floatBitsToUint(d * float(qs));
+        }
+    }
+}

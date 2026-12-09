@@ -1,0 +1,44 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// GDN prefill pass 1 (token-parallel): Dispatch (16, B, 1), one workgroup per (k-head, token).
+// In place on the conv output: q -> q / |q| / sqrt(128), k -> k / |k|,
+// alpha (ab_off + vh) -> decay = exp(A * softplus(alpha + dt_bias)), beta (ab_off + 32 + vh) -> sigmoid(beta),
+// for v-heads vh = kh and kh + 16 (vh & 15 == kh). The scan pass then needs no cross-column reductions.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0)           buffer BufIn  { float inp[]; };
+layout(std430, binding = 2) readonly  buffer BufPar { float par[]; };
+
+layout(push_constant) uniform PC {
+    uint st_off, par_off, z_off, ab_off;
+    float rms_eps;
+    uint ssm_a_neg_exp, B, in_stride;
+} pc;
+
+shared float shq[8];
+shared float shk[8];
+
+void main() {
+    uint kh = gl_WorkGroupID.x;
+    uint b  = gl_WorkGroupID.y;
+    uint j  = gl_LocalInvocationID.x;
+    uint base = b * pc.in_stride;
+    float qv = inp[base + kh * 128u + j];
+    float kv = inp[base + 2048u + kh * 128u + j];
+    float q2 = subgroupAdd(qv * qv), k2 = subgroupAdd(kv * kv);
+    if (subgroupElect()) { shq[gl_SubgroupID] = q2; shk[gl_SubgroupID] = k2; }
+    barrier();
+    float qsum = 0.0, ksum = 0.0;
+    for (uint g = 0u; g < gl_NumSubgroups; ++g) { qsum += shq[g]; ksum += shk[g]; }
+    inp[base + kh * 128u + j]         = qv * inversesqrt(qsum + 1e-6) * inversesqrt(128.0);
+    inp[base + 2048u + kh * 128u + j] = kv * inversesqrt(ksum + 1e-6);
+    if (j < 2u) {
+        uint vh = kh + 16u * j;
+        float a_raw   = par[pc.par_off + vh];
+        float a_coeff = (pc.ssm_a_neg_exp != 0u) ? a_raw : -exp(a_raw);
+        float xsp     = inp[base + pc.ab_off + vh] + par[pc.par_off + 32u + vh];
+        float sp      = (xsp > 20.0) ? xsp : log(1.0 + exp(xsp));
+        inp[base + pc.ab_off + vh]       = exp(a_coeff * sp);
+        inp[base + pc.ab_off + 32u + vh] = 1.0 / (1.0 + exp(-inp[base + pc.ab_off + 32u + vh]));
+    }
+}

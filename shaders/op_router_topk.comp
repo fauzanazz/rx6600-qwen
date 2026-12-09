@@ -1,0 +1,76 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Single workgroup of 256 threads: reads precomputed 257 floats from buf_logits
+// (logits[0..255] = router logits, logits[256] = sh_gate_logit),
+// computes softmax, filters to GPU-cached slots, selects top-K normalized weights, and writes sh_scale!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufLogits { float rlog[]; };
+layout(std430, binding = 1) readonly buffer BufDummy  { float x[]; };
+layout(std430, binding = 2) readonly buffer BufMap    { int exp_map[]; };
+layout(std430, binding = 3) writeonly buffer BufOut   { float rout[]; };
+
+layout(push_constant) uniform PC {
+    uint map_off;
+    uint K_use;
+} pc;
+
+shared float s_probs[256];
+shared int   s_slot[256];
+shared float s_sub[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint bt  = gl_WorkGroupID.x;
+    uint loff = bt * 257u;
+    uint roff = bt * 32u;
+    // 1. Read precomputed router logit for expert tid
+    float logit = rlog[loff + tid];
+    // 2. Workgroup max for numerically stable softmax
+    float sg_max = subgroupMax(logit);
+    if (subgroupElect()) s_sub[gl_SubgroupID] = sg_max;
+    barrier();
+    float gmax = s_sub[0];
+    for (uint s = 1u; s < gl_NumSubgroups; ++s) gmax = max(gmax, s_sub[s]);
+
+    float ex = exp(logit - gmax);
+    float sg_sum = subgroupAdd(ex);
+    if (subgroupElect()) s_sub[gl_SubgroupID] = sg_sum;
+    barrier();
+    float gsum = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) gsum += s_sub[s];
+
+    int slot = exp_map[pc.map_off + tid];
+    s_probs[tid] = (slot >= 0) ? (ex / gsum) : -1.0;
+    s_slot[tid]  = slot;
+    barrier();
+
+    // 3. Thread 0 picks top K_use cached experts and writes sh_scale
+    if (tid == 0u) {
+        float sh_logit = rlog[loff + 256u];
+        rout[roff + 16u] = 1.0 / (1.0 + exp(-sh_logit));
+        int   best_slot[8];
+        float best_w[8];
+        for (uint k = 0u; k < 8u; ++k) { best_slot[k] = 0; best_w[k] = -1.0; }
+
+        for (uint e = 0u; e < 256u; ++e) {
+            float p = s_probs[e];
+            if (p > best_w[pc.K_use - 1u]) {
+                best_w[pc.K_use - 1u]    = p;
+                best_slot[pc.K_use - 1u] = s_slot[e];
+                for (int j = int(pc.K_use) - 1; j > 0 && best_w[j] > best_w[j - 1]; --j) {
+                    float tw = best_w[j]; best_w[j] = best_w[j - 1]; best_w[j - 1] = tw;
+                    int ts = best_slot[j]; best_slot[j] = best_slot[j - 1]; best_slot[j - 1] = ts;
+                }
+            }
+        }
+        float wsum = 0.0;
+        for (uint k = 0u; k < pc.K_use; ++k) wsum += max(best_w[k], 0.0);
+        float inv = (wsum > 0.0) ? (1.0 / wsum) : 0.0;
+        for (uint k = 0u; k < 8u; ++k) {
+            rout[roff + k]      = uintBitsToFloat(uint(best_slot[k]));
+            rout[roff + 8u + k] = (k < pc.K_use) ? (max(best_w[k], 0.0) * inv) : 0.0;
+        }
+    }
+}

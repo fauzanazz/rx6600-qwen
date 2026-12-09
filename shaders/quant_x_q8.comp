@@ -1,0 +1,40 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Quantizes B activation rows X[t * x_stride + k] (k < K) to int8 per 32-k block for gemm_q4_i8.
+// Dispatch (B, 1, 1), 64 threads; each thread packs one 8-group, 4 threads (one cluster) = one block.
+// Output (uint offsets into binding 1):
+//   xq[(t * K/32 + blk) * 8 + g8 * 2 + {0,1}] = int8 x4 of the group's EVEN k (0,2,4,6) / ODD k (1,3,5,7)
+//     (matches the lo/hi nibble split of Q4_64 weights in gemm_q4_i8)
+//   xd[ds_off + 2 * (t * K/32 + blk)] = vec2(scale d, d * sum(q))
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufX { float x[]; };
+layout(std430, binding = 1) writeonly buffer BufQ { uint xq[]; };
+
+layout(push_constant) uniform PC { uint K, x_stride, ds_off; } pc;
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint nb = pc.K >> 5u;
+    for (uint g = gl_LocalInvocationID.x; g < (pc.K >> 3u); g += 64u) {   // uniform trip count (K % 256 == 0)
+        uint b = t * pc.x_stride + g * 8u;
+        vec4 v0 = vec4(x[b], x[b + 1u], x[b + 2u], x[b + 3u]);
+        vec4 v1 = vec4(x[b + 4u], x[b + 5u], x[b + 6u], x[b + 7u]);
+        vec4 a = max(abs(v0), abs(v1));
+        float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 4u);
+        float d = amax / 127.0;
+        float id = amax > 0.0 ? 1.0 / d : 0.0;
+        ivec4 q0 = ivec4(round(v0 * id));
+        ivec4 q1 = ivec4(round(v1 * id));
+        int qs = subgroupClusteredAdd(q0.x + q0.y + q0.z + q0.w + q1.x + q1.y + q1.z + q1.w, 4u);
+        uint blk = g >> 2u;
+        uint o = (t * nb + blk) * 8u + (g & 3u) * 2u;
+        xq[o]      = uint(q0.x & 0xFF) | (uint(q0.z & 0xFF) << 8u) | (uint(q1.x & 0xFF) << 16u) | (uint(q1.z & 0xFF) << 24u);
+        xq[o + 1u] = uint(q0.y & 0xFF) | (uint(q0.w & 0xFF) << 8u) | (uint(q1.y & 0xFF) << 16u) | (uint(q1.w & 0xFF) << 24u);
+        if ((g & 3u) == 0u) {
+            uint so = pc.ds_off + 2u * (t * nb + blk);
+            xq[so]      = floatBitsToUint(d);
+            xq[so + 1u] = floatBitsToUint(d * float(qs));
+        }
+    }
+}

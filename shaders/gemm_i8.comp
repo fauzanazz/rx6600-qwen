@@ -1,0 +1,202 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// Int8 tiled batch GEMM: quantized weights x int8 activations (quant_x_q8).
+// Build with one of -DFMT_Q8_0 / -DFMT_Q4_K / -DFMT_IQ3_S, optionally -DSWIGLU.
+// Engine loads: gemm_i8_{q8_0,q4_k,iq3_s}.spv (plain) and swiglu_i8_{q8_0,q4_k}.spv (-DSWIGLU).
+//   plain : Dispatch (ceil(M/64), ceil(B/64), 1); bindings w, xq, y.          Tile = 64 rows x 64 tokens.
+//   SWIGLU: Dispatch (ceil(M/32), ceil(B/64), 1); bindings wg, wu, xq, y.     Tile = 32 gate + 32 up rows x 64 tokens,
+//           y = silu(gate) * up.
+// 256 threads; thread owns rows ty+16i and tokens tx+16j (bank-conflict-free). One 64-k step (two 32-blocks h) per
+// iteration. Each loader turns a 32-k block of one row into 8 int8x4 words in the quant_x_q8 order (per 8-group:
+// even k, then odd k) plus (dw, mw):  y += dw * dx * dot(qw, qx) + mw * dx * sum(qx).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#ifdef SWIGLU
+layout(std430, binding = 0) readonly buffer BufWg { uint wg[]; };
+layout(std430, binding = 1) readonly buffer BufWu { uint wu[]; };
+layout(std430, binding = 2) readonly buffer BufQ  { uint xq[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+#define ROWS 32u
+#else
+layout(std430, binding = 0) readonly buffer BufW  { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufQ  { uint xq[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+#define ROWS 64u
+#endif
+
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_u32, ds_off;
+} pc;
+
+#define RD8(BUF, bo)  ((BUF[(bo) >> 2u] >> (((bo) & 3u) * 8u)) & 0xFFu)
+// 32-bit read at a 2-byte-aligned byte offset
+#define LD32(BUF, bo) ((((bo) & 3u) == 0u) ? BUF[(bo) >> 2u] : ((BUF[(bo) >> 2u] >> 16u) | (BUF[((bo) >> 2u) + 1u] << 16u)))
+
+// natural-order words A = k0..3, B = k4..7  ->  (k0,k2,k4,k6), (k1,k3,k5,k7)
+uvec2 perm(uint A, uint B) {
+    return uvec2((A & 0xFFu) | ((A >> 8u) & 0xFF00u) | ((B & 0xFFu) << 16u) | ((B << 8u) & 0xFF000000u),
+                 ((A >> 8u) & 0xFFu) | ((A >> 16u) & 0xFF00u) | ((B << 8u) & 0xFF0000u) | (B & 0xFF000000u));
+}
+
+#ifdef FMT_IQ3_S
+#include "iq3s_grid.glsl"
+#endif
+
+// LOADER(name, BUF): row, kb = 32-block index, g = 8-group (0..3) -> (even word, odd word); sc = (dw, mw)
+#if defined(FMT_Q8_0)
+#define LOADER(NAME, BUF) \
+uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
+    uint bo = pc.w_off_u32 * 4u + (row * (pc.K >> 5u) + kb) * 34u; \
+    sc = vec2(unpackHalf2x16(LD32(BUF, bo)).x, 0.0); \
+    uint b1 = bo + 2u + 8u * g, b2 = bo + 6u + 8u * g; \
+    return perm(LD32(BUF, b1), LD32(BUF, b2)); \
+}
+#elif defined(FMT_Q4_K)
+#define LOADER(NAME, BUF) \
+uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
+    uint bo = pc.w_off_u32 * 4u + (row * (pc.K >> 8u) + (kb >> 3u)) * 144u; \
+    uint j = kb & 7u; \
+    vec2 dm = unpackHalf2x16(BUF[bo >> 2u]); \
+    uint s, m; \
+    if (j < 4u) { uint b1 = bo + 4u + j, b2 = bo + 8u + j; s = RD8(BUF, b1) & 63u; m = RD8(BUF, b2) & 63u; } \
+    else { uint b1 = bo + 8u + j, b2 = bo + j, b3 = bo + 4u + j; \
+           uint q8j = RD8(BUF, b1), q0j = RD8(BUF, b2), q4j = RD8(BUF, b3); \
+           s = (q8j & 0xFu) | ((q0j >> 6u) << 4u); m = (q8j >> 4u) | ((q4j >> 6u) << 4u); } \
+    sc = vec2(dm.x * float(s), -dm.y * float(m)); \
+    uint wi = (bo + 16u + 32u * (j >> 1u) + 8u * g) >> 2u; \
+    uint sh = 4u * (j & 1u); \
+    return perm((BUF[wi] >> sh) & 0x0F0F0F0Fu, (BUF[wi + 1u] >> sh) & 0x0F0F0F0Fu); \
+}
+#elif defined(FMT_IQ3_S)
+#define LOADER(NAME, BUF) \
+uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
+    uint bo = pc.w_off_u32 * 4u + (row * (pc.K >> 8u) + (kb >> 3u)) * 110u; \
+    uint sub = kb & 7u; \
+    float d = unpackHalf2x16(LD32(BUF, bo)).x; \
+    uint bs = bo + 106u + (sub >> 1u); uint scb = RD8(BUF, bs); \
+    sc = vec2(d * float(1u + 2u * (((sub & 1u) == 0u) ? (scb & 0xFu) : (scb >> 4u))), 0.0); \
+    uint bh = bo + 66u + sub; uint qh = RD8(BUF, bh); \
+    uint bq = bo + 2u + sub * 8u + (g >> 1u) * 4u; uint qw = LD32(BUF, bq) >> (16u * (g & 1u)); \
+    uint bg = bo + 74u + sub * 4u; uint sg = (LD32(BUF, bg) >> (8u * g)) & 0xFFu; \
+    uint g1 = iq3s_grid[(qw & 0xFFu)         | ((qh << (8u - 2u * g)) & 256u)]; \
+    uint g2 = iq3s_grid[((qw >> 8u) & 0xFFu) | ((qh << (7u - 2u * g)) & 256u)]; \
+    uint m1 = (((sg & 0xFu) * 0x00204081u) & 0x01010101u); \
+    uint m2 = (((sg >> 4u)  * 0x00204081u) & 0x01010101u); \
+    return perm((g1 ^ (m1 * 0xFFu)) + m1, (g2 ^ (m2 * 0xFFu)) + m2); \
+}
+#else
+#error "define one of FMT_Q8_0 / FMT_Q4_K / FMT_IQ3_S"
+#endif
+
+#ifdef SWIGLU
+LOADER(load_g, wg)
+LOADER(load_u, wu)
+#else
+LOADER(load_w, w)
+#endif
+
+shared uvec4 sW[64][4];   // [h*2 + {0,1}]: 8 int8x4 words per row per 32-block h
+shared vec4  sWd[64];     // (dw, mw) for h0, then h1
+shared uvec4 sX[64][5];   // [h*2 + {0,1}], [4] = padding: row stride 20 words -> conflict-free b128 reads
+shared vec4  sXd[64];     // (d, d*sum q) for h0, then h1
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint lid = ty * 16u + tx;
+    uint m0 = gl_WorkGroupID.x * ROWS;
+    uint n0 = gl_WorkGroupID.y * 64u;
+    uint nb32 = pc.K >> 5u;
+
+    float acc[4][4];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+
+    uint ml = lid >> 2u;   // tile row 0..63 (SWIGLU: 0..31 gate, 32..63 up)
+    uint g  = lid & 3u;
+#ifdef SWIGLU
+    uint grow = m0 + (ml & 31u);
+#else
+    uint grow = m0 + ml;
+#endif
+
+    for (uint ib = 0u; ib < (nb32 >> 1u); ++ib) {
+        // 1. W tile: 64 rows x 64 k; each thread decodes one 8-group of both 32-blocks
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uvec2 q = uvec2(0u); vec2 sc = vec2(0.0);
+            if (grow < pc.M) {
+#ifdef SWIGLU
+                q = (ml < 32u) ? load_g(grow, 2u * ib + h, g, sc) : load_u(grow, 2u * ib + h, g, sc);
+#else
+                q = load_w(grow, 2u * ib + h, g, sc);
+#endif
+            }
+            sW[ml][2u * h + (g >> 1u)][(g & 1u) * 2u]      = q.x;
+            sW[ml][2u * h + (g >> 1u)][(g & 1u) * 2u + 1u] = q.y;
+            if (g == 0u) { if (h == 0u) sWd[ml].xy = sc; else sWd[ml].zw = sc; }
+        }
+
+        // 2. X tile: 64 tokens x 16 words (two 32-blocks are contiguous), 4 per thread (coalesced)
+        [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+            uint idx = lid + e * 256u;
+            uint t = idx >> 4u, wi = idx & 15u;
+            uint gn = n0 + t;
+            sX[t][wi >> 2u][wi & 3u] = (gn < pc.B) ? xq[(gn * nb32 + 2u * ib) * 8u + wi] : 0u;
+        }
+        if (lid < 64u) {
+            uint gn = n0 + lid;
+            uint so = pc.ds_off + 2u * (gn * nb32 + 2u * ib);
+            sXd[lid] = (gn < pc.B) ? uintBitsToFloat(uvec4(xq[so], xq[so + 1u], xq[so + 2u], xq[so + 3u])) : vec4(0.0);
+        }
+        barrier();
+
+        // 3. 4x4 outputs, 8 dot4 per 32-block
+        [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+            uvec4 xa[4], xb[4]; vec2 xd[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                xa[j] = sX[tx + 16u * j][2u * h]; xb[j] = sX[tx + 16u * j][2u * h + 1u];
+                vec4 dd = sXd[tx + 16u * j]; xd[j] = (h == 0u) ? dd.xy : dd.zw;
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                uvec4 wa = sW[ty + 16u * i][2u * h], wb = sW[ty + 16u * i][2u * h + 1u];
+                vec4 wdd = sWd[ty + 16u * i];
+                vec2 wd = (h == 0u) ? wdd.xy : wdd.zw;
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    int s = dotPacked4x8EXT(int(wa.x), int(xa[j].x)) + dotPacked4x8EXT(int(wa.y), int(xa[j].y))
+                          + dotPacked4x8EXT(int(wa.z), int(xa[j].z)) + dotPacked4x8EXT(int(wa.w), int(xa[j].w))
+                          + dotPacked4x8EXT(int(wb.x), int(xb[j].x)) + dotPacked4x8EXT(int(wb.y), int(xb[j].y))
+                          + dotPacked4x8EXT(int(wb.z), int(xb[j].z)) + dotPacked4x8EXT(int(wb.w), int(xb[j].w));
+                    acc[i][j] += wd.x * (xd[j].x * float(s)) + wd.y * xd[j].y;
+                }
+            }
+        }
+        barrier();
+    }
+
+#ifdef SWIGLU
+    // acc[0..1] = gate rows ty, ty+16; acc[2..3] = up rows of the same output rows
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+        uint r = m0 + ty + 16u * i;
+        if (r >= pc.M) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint c = n0 + tx + 16u * j;
+            if (c >= pc.B) continue;
+            float gv = acc[i][j];
+            y[c * pc.y_stride + r] = (gv / (1.0 + exp(-gv))) * acc[i + 2u][j];
+        }
+    }
+#else
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint r = m0 + ty + 16u * i;
+        if (r >= pc.M) continue;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint c = n0 + tx + 16u * j;
+            if (c >= pc.B) continue;
+            uint yi = c * pc.y_stride + r;
+            if (pc.add_mode != 0u) y[yi] += acc[i][j];
+            else y[yi] = acc[i][j];
+        }
+    }
+#endif
+}

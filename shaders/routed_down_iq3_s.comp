@@ -1,0 +1,68 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+// Dispatch: (M=2048, 1, 1) -> loops k=0..K_use-1 and accumulates weighted IQ3_S down_proj straight into y[row]!
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufRoute { float rout[]; };
+layout(std430, binding = 2) readonly buffer BufAct   { float act[]; };
+layout(std430, binding = 3)          buffer BufY     { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint slot_stride;
+    uint down_rel_off;
+    uint K_use;
+} pc;
+
+#include "iq3s_grid.glsl"
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint bt  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = tid >> 2u;
+    uint l   = tid & 3u;
+    uint nb  = pc.K >> 8u;
+
+    float grand = 0.0;
+    for (uint k = 0u; k < pc.K_use; ++k) {
+        uint slot = floatBitsToUint(rout[bt * 32u + k]);
+        float wk  = rout[bt * 32u + 8u + k];
+        if (wk == 0.0) continue;
+        uint row_base = slot * pc.slot_stride + pc.down_rel_off + row * nb * 110u;
+        uint abase = (bt * 8u + k) * pc.K;
+        float sum = 0.0;
+        for (uint ib = 0u; ib < nb; ++ib) {
+            uint bo = row_base + ib * 110u;
+            float d = unpackHalf2x16(read_u16(bo)).x;
+            uint sc_byte = read_u8(bo + 106u + (sub >> 1u));
+            uint sc4 = ((sub & 1u) == 0u) ? (sc_byte & 0xFu) : (sc_byte >> 4u);
+            float db = d * float(1u + 2u * sc4);
+            uint qs_off = bo + 2u + tid * 2u;
+            uint qh_val = read_u8(bo + 66u + sub);
+            uint sg     = read_u8(bo + 74u + tid);
+            uint g1 = iq3s_grid[read_u8(qs_off + 0u) | ((qh_val << (8u - 2u * l)) & 256u)];
+            uint g2 = iq3s_grid[read_u8(qs_off + 1u) | ((qh_val << (7u - 2u * l)) & 256u)];
+            uint x0 = abase + ib * 256u + tid * 8u;
+            float s = 0.0;
+            for (uint j = 0u; j < 4u; ++j) {
+                float v1 = float((g1 >> (j * 8u)) & 0xFFu);
+                float v2 = float((g2 >> (j * 8u)) & 0xFFu);
+                float sgn1 = ((sg & (1u << j)) != 0u) ? -1.0 : 1.0;
+                float sgn2 = ((sg & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0;
+                s += v1 * sgn1 * act[x0 + j] + v2 * sgn2 * act[x0 + 4u + j];
+            }
+            sum += db * s;
+        }
+        grand += wk * subgroupClusteredAdd(sum, 32u);
+    }
+    if (tid == 0u) y[bt * pc.M + row] += grand;
+}

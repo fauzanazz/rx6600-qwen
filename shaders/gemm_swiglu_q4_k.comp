@@ -1,0 +1,71 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Zero-spill B_TILE=8 batched Fused SwiGLU Q4_K: Dispatch (ceil(M/4), ceil(B/8), 1)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer BufWg { uint wg[]; };
+layout(std430, binding = 1) readonly buffer BufWu { uint wu[]; };
+layout(std430, binding = 2) readonly buffer BufX  { float x[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, pad0, pad1, pad2;
+} pc;
+
+uint read_u8g(uint bo) { return (wg[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u8u(uint bo) { return (wu[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+void get_sm_g(uint j, uint sb, out uint d, out uint m) {
+    if (j < 4u) { d = read_u8g(sb + j) & 63u; m = read_u8g(sb + j + 4u) & 63u; }
+    else { d = (read_u8g(sb + j + 4u) & 0xFu) | ((read_u8g(sb + j - 4u) >> 6u) << 4u);
+           m = (read_u8g(sb + j + 4u) >> 4u)  | ((read_u8g(sb + j) >> 6u) << 4u); }
+}
+void get_sm_u(uint j, uint sb, out uint d, out uint m) {
+    if (j < 4u) { d = read_u8u(sb + j) & 63u; m = read_u8u(sb + j + 4u) & 63u; }
+    else { d = (read_u8u(sb + j + 4u) & 0xFu) | ((read_u8u(sb + j - 4u) >> 6u) << 4u);
+           m = (read_u8u(sb + j + 4u) >> 4u)  | ((read_u8u(sb + j) >> 6u) << 4u); }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint b0  = gl_WorkGroupID.y * 8u;
+    if (row >= pc.M || b0 >= pc.B) return;
+    uint bn  = min(8u, pc.B - b0);
+    uint tid = gl_LocalInvocationID.x;
+    uint nb  = pc.K >> 8u;
+    uint row_base = row * nb * 144u;
+
+    float ag[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    float au[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint bo = row_base + ib * 144u;
+        vec2 dmg = unpackHalf2x16(wg[bo >> 2u]);
+        vec2 dmu = unpackHalf2x16(wu[bo >> 2u]);
+        uint xblk = ib * 256u;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint sg1, mg1, sg2, mg2, su1, mu1, su2, mu2;
+            get_sm_g(c * 2u,      bo + 4u, sg1, mg1);
+            get_sm_g(c * 2u + 1u, bo + 4u, sg2, mg2);
+            get_sm_u(c * 2u,      bo + 4u, su1, mu1);
+            get_sm_u(c * 2u + 1u, bo + 4u, su2, mu2);
+            uint qg = read_u8g(bo + 16u + c * 32u + tid);
+            uint qu = read_u8u(bo + 16u + c * 32u + tid);
+            float vg1 = dmg.x * float(sg1) * float(qg & 0xFu) - dmg.y * float(mg1);
+            float vg2 = dmg.x * float(sg2) * float(qg >> 4u)  - dmg.y * float(mg2);
+            float vu1 = dmu.x * float(su1) * float(qu & 0xFu) - dmu.y * float(mu1);
+            float vu2 = dmu.x * float(su2) * float(qu >> 4u)  - dmu.y * float(mu2);
+            uint x1 = xblk + c * 64u + tid;
+            uint x2 = x1 + 32u;
+            for (uint t = 0u; t < bn; ++t) {
+                uint xb = (b0 + t) * pc.x_stride;
+                float xv1 = x[xb + x1], xv2 = x[xb + x2];
+                ag[t] += vg1 * xv1 + vg2 * xv2;
+                au[t] += vu1 * xv1 + vu2 * xv2;
+            }
+        }
+    }
+    for (uint t = 0u; t < bn; ++t) {
+        float tg = subgroupClusteredAdd(ag[t], 32u);
+        float tu = subgroupClusteredAdd(au[t], 32u);
+        if (tid == 0u) y[(b0 + t) * pc.y_stride + row] = (tg / (1.0 + exp(-tg))) * tu;
+    }
+}

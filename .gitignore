@@ -1,0 +1,37 @@
+# Vendored toolchains & archives
+tools/
+
+# Local backups & runtime scratch
+backup/
+build/
+build_prev/
+baseline/
+models/
+toktest_tmp/
+
+# Debug artifacts & large prompt captures
+debug/*.log
+debug/pi_req.json
+debug/llama_prompt.txt
+debug/toktest/*.bin
+
+# Compiled binaries, shaders, and debug symbols
+*.exe
+*.dll
+*.lib
+*.pdb
+*.obj
+*.o
+*.a
+*.spv
+*.gguf
+*.bin
+*.log
+*.zip
+*.tar.xz
+
+# Python / OS / editor junk
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

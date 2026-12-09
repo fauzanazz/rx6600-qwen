@@ -1,0 +1,107 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Tiled 64x64x32 shared-memory GEMM for IQ3_S!
+// Dispatch: (ceil(M/64), ceil(B/64), 1), local_size=(16, 16, 1) -> ~28 VGPRs, 16.7 KiB LDS!
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, w_off_bytes, pad;
+} pc;
+
+#include "iq3s_grid.glsl"
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+
+shared float sW[64][33];
+shared float sX[32][65];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint lid = ty * 16u + tx;
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint n0 = gl_WorkGroupID.y * 64u;
+    uint nb = pc.K >> 8u;
+
+    float a00=0.0, a01=0.0, a02=0.0, a03=0.0;
+    float a10=0.0, a11=0.0, a12=0.0, a13=0.0;
+    float a20=0.0, a21=0.0, a22=0.0, a23=0.0;
+    float a30=0.0, a31=0.0, a32=0.0, a33=0.0;
+
+    uint ml = lid >> 2u;   // 0..63
+    uint l  = lid & 3u;    // 0..3 (each loads 8 weights = 1/4 of a 32-elem subblock!)
+    uint grow = m0 + ml;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        if (grow < pc.M) {
+            uint ib  = k0 >> 8u;
+            uint sub = (k0 >> 5u) & 7u;
+            uint tid = sub * 4u + l;
+            uint bo  = pc.w_off_bytes + (grow * nb + ib) * 110u;
+            float d  = unpackHalf2x16(read_u16(bo)).x;
+            uint scb = read_u8(bo + 106u + (sub >> 1u));
+            uint sc4 = ((sub & 1u) == 0u) ? (scb & 0xFu) : (scb >> 4u);
+            float db = d * float(1u + 2u * sc4);
+            uint qs  = bo + 2u + tid * 2u;
+            uint qh  = read_u8(bo + 66u + sub);
+            uint sg  = read_u8(bo + 74u + tid);
+            uint g1  = iq3s_grid[read_u8(qs)      | ((qh << (8u - 2u * l)) & 256u)];
+            uint g2  = iq3s_grid[read_u8(qs + 1u) | ((qh << (7u - 2u * l)) & 256u)];
+            uint kc  = l * 8u;
+            sW[ml][kc+0u] = db * (((sg &  1u) != 0u) ? -1.0 : 1.0) * float((g1 >>  0u) & 0xFFu);
+            sW[ml][kc+1u] = db * (((sg &  2u) != 0u) ? -1.0 : 1.0) * float((g1 >>  8u) & 0xFFu);
+            sW[ml][kc+2u] = db * (((sg &  4u) != 0u) ? -1.0 : 1.0) * float((g1 >> 16u) & 0xFFu);
+            sW[ml][kc+3u] = db * (((sg &  8u) != 0u) ? -1.0 : 1.0) * float((g1 >> 24u) & 0xFFu);
+            sW[ml][kc+4u] = db * (((sg & 16u) != 0u) ? -1.0 : 1.0) * float((g2 >>  0u) & 0xFFu);
+            sW[ml][kc+5u] = db * (((sg & 32u) != 0u) ? -1.0 : 1.0) * float((g2 >>  8u) & 0xFFu);
+            sW[ml][kc+6u] = db * (((sg & 64u) != 0u) ? -1.0 : 1.0) * float((g2 >> 16u) & 0xFFu);
+            sW[ml][kc+7u] = db * (((sg &128u) != 0u) ? -1.0 : 1.0) * float((g2 >> 24u) & 0xFFu);
+        } else {
+            uint kc = l * 8u;
+            for (uint i = 0u; i < 8u; ++i) sW[ml][kc + i] = 0.0;
+        }
+
+        for (uint e = 0u; e < 8u; ++e) {
+            uint idx = lid + e * 256u;
+            uint kl = idx & 31u;
+            uint nl = idx >> 5u;
+            uint gn = n0 + nl;
+            sX[kl][nl] = (gn < pc.B) ? x[gn * pc.x_stride + k0 + kl] : 0.0;
+        }
+        barrier();
+
+        uint mr = ty * 4u;
+        uint nc = tx * 4u;
+        for (uint k = 0u; k < 32u; ++k) {
+            float w0 = sW[mr+0u][k], w1 = sW[mr+1u][k], w2 = sW[mr+2u][k], w3 = sW[mr+3u][k];
+            float x0 = sX[k][nc+0u], x1 = sX[k][nc+1u], x2 = sX[k][nc+2u], x3 = sX[k][nc+3u];
+            a00 += w0*x0; a01 += w0*x1; a02 += w0*x2; a03 += w0*x3;
+            a10 += w1*x0; a11 += w1*x1; a12 += w1*x2; a13 += w1*x3;
+            a20 += w2*x0; a21 += w2*x1; a22 += w2*x2; a23 += w2*x3;
+            a30 += w3*x0; a31 += w3*x1; a32 += w3*x2; a33 += w3*x3;
+        }
+        barrier();
+    }
+
+    uint mr = m0 + ty * 4u;
+    uint nc = n0 + tx * 4u;
+    float out_v[4][4] = float[4][4](
+        float[4](a00, a01, a02, a03),
+        float[4](a10, a11, a12, a13),
+        float[4](a20, a21, a22, a23),
+        float[4](a30, a31, a32, a33)
+    );
+    for (uint i = 0u; i < 4u; ++i) {
+        if (mr + i >= pc.M) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (nc + j >= pc.B) continue;
+            uint yi = (nc + j) * pc.y_stride + (mr + i);
+            if (pc.add_mode != 0u) y[yi] += out_v[i][j];
+            else y[yi] = out_v[i][j];
+        }
+    }
+}

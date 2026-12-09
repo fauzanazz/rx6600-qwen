@@ -1,0 +1,34 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { float w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint w_off_u32;
+    float scale;
+    uint add_mode;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = pc.w_off_u32 + row * pc.K;
+
+    float sum = 0.0;
+    for (uint i = tid; i < pc.K; i += 32u) {
+        sum += w[base + i] * x[i];
+    }
+
+    float tot = subgroupClusteredAdd(sum, 32u) * pc.scale;
+    if (tid == 0u) {
+        if (pc.add_mode != 0u) y[row] += tot;
+        else y[row] = tot;
+    }
+}

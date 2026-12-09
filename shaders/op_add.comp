@@ -1,0 +1,21 @@
+#version 460
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+layout(std430, binding = 1) buffer BufB { float b[]; };
+layout(std430, binding = 2) readonly buffer BufDummy { float d[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint mode; // 0: b[i] += a[i]; 1: b[i] = a[i]; 2: b[i] *= sigmoid(a[256])
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint bt = gl_WorkGroupID.y;
+    if (i >= pc.N) return;
+    uint idx = bt * pc.N + i;
+    if (pc.mode == 0u) b[idx] += a[idx];
+    else if (pc.mode == 1u) b[idx] = a[idx];
+    else b[idx] *= (1.0 / (1.0 + exp(-a[bt * 257u + 256u])));
+}

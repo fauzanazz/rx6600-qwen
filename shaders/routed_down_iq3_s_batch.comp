@@ -1,0 +1,123 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Expert-grouped IQ3_S down proj for prefill: Dispatch (ceil(M/64), n_slots, ceil(B/32)).
+// One workgroup = 64 output rows x one 32-token chunk of one cached expert; thread lid owns row m0 + lid/2,
+// 32-k sub-blocks with parity lid&1 (split-K, merged by subgroupShuffleXor(.., 1)),
+// decodes it straight into signed int8 registers and runs dotPacked4x8EXT against int8 activations
+// (moe_quant_act) staged in LDS. Token lists / route weights / int8 activations: moe scratch (binding 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };   // see moe_prep_q8.comp, moe_quant_act.comp
+layout(std430, binding = 3) writeonly buffer BufOut  { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, slot_stride, down_rel_off, K_use, B, pad0, pad1;
+} pc;
+
+#include "iq3s_grid.glsl"
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+// 32-bit read at a 2-byte-aligned byte offset (IQ3_S blocks are 110 B, so bo & 3 is 0 or 2)
+uint ld32(uint bo) {
+    uint i = bo >> 2u;
+    return ((bo & 3u) == 0u) ? w[i] : ((w[i] >> 16u) | (w[i + 1u] << 16u));
+}
+
+#define TN 32u
+#define KS 256u
+
+shared uint  s_row[TN];   // activation row bt*8+k
+shared float s_wk[TN];
+shared uvec4 sXq[(KS / 4u) * 8u];  // [kgroup4 * 8 + token / 4]
+shared vec4  sXd[(KS / 32u) * 8u]; // [kblock32 * 8 + token / 4]
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint n0 = gl_WorkGroupID.z * TN;
+
+    uint cnt = moe[slot];
+    if (cnt <= n0) return;   // uniform
+    uint tn = min(TN, cnt - n0);
+    if (lid < tn) {
+        s_row[lid] = moe[256u + slot * pc.B + n0 + lid];
+        s_wk[lid] = uintBitsToFloat(moe[256u + 256u * pc.B + slot * pc.B + n0 + lid]);
+    }
+    barrier();
+    uint H = pc.M, I = pc.K;
+    uint a0 = 256u + 512u * pc.B + pc.B * (H >> 2u) + pc.B * (H >> 5u);
+    uint ad_off = a0 + pc.B * 8u * (I >> 2u);
+
+    uint kh  = lid & 1u;   // split-K half
+    uint row = gl_WorkGroupID.x * 64u + (lid >> 1u);
+    bool row_ok = row < pc.M;
+    uint nb = pc.K >> 8u;
+    uint rowoff = slot * pc.slot_stride + pc.down_rel_off + min(row, pc.M - 1u) * nb * 110u;
+
+    vec4 acc[8];
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] = vec4(0.0);
+
+    for (uint kk0 = 0u; kk0 < pc.K; kk0 += KS) {
+        for (uint i = lid; i < (KS / 4u) * tn; i += 128u) {
+            uint t = i / (KS / 4u), kg = i - t * (KS / 4u);
+            sXq[kg * 8u + (t >> 2u)][t & 3u] = moe[a0 + s_row[t] * (I >> 2u) + (kk0 >> 2u) + kg];
+        }
+        for (uint i = lid; i < (KS / 32u) * tn; i += 128u) {
+            uint t = i / (KS / 32u), kb = i - t * (KS / 32u);
+            sXd[kb * 8u + (t >> 2u)][t & 3u] = uintBitsToFloat(moe[ad_off + s_row[t] * (I >> 5u) + (kk0 >> 5u) + kb]);
+        }
+        barrier();
+
+        for (uint i2 = 0u; i2 < KS / 64u; ++i2) {
+            uint sb = 2u * i2 + kh;
+            uint k   = kk0 + sb * 32u;
+            uint bo  = rowoff + (k >> 8u) * 110u;
+            uint sub = (k >> 5u) & 7u;
+            float d  = unpackHalf2x16(ld32(bo)).x;
+            uint scb = read_u8(bo + 106u + (sub >> 1u));
+            float db = d * float(1u + 2u * (((sub & 1u) == 0u) ? (scb & 0xFu) : (scb >> 4u)));
+            uint qh  = read_u8(bo + 66u + sub);
+            uint sg4 = ld32(bo + 74u + sub * 4u);
+            uint q0  = ld32(bo + 2u + sub * 8u);
+            uint q1  = ld32(bo + 6u + sub * 8u);
+            // signed int8 weights: bytes with sign bit set become -g ((g ^ 0xFF) + 1; g <= 15, no carry)
+            uint wq[8];
+            [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+                uint qw = ((l < 2u) ? q0 : q1) >> (16u * (l & 1u));
+                uint g1 = iq3s_grid[(qw & 0xFFu)         | ((qh << (8u - 2u * l)) & 256u)];
+                uint g2 = iq3s_grid[((qw >> 8u) & 0xFFu) | ((qh << (7u - 2u * l)) & 256u)];
+                uint sg = (sg4 >> (8u * l)) & 0xFFu;
+                uint m1 = (((sg & 0xFu) * 0x00204081u) & 0x01010101u);
+                uint m2 = (((sg >> 4u)  * 0x00204081u) & 0x01010101u);
+                wq[2u * l]      = (g1 ^ (m1 * 0xFFu)) + m1;
+                wq[2u * l + 1u] = (g2 ^ (m2 * 0xFFu)) + m2;
+            }
+            [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+                if (t4 * 4u < tn) {
+                    ivec4 si = ivec4(0);
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                        uvec4 xv = sXq[(sb * 8u + j) * 8u + t4];
+                        int wj = int(wq[j]);
+                        si += ivec4(dotPacked4x8EXT(wj, int(xv.x)), dotPacked4x8EXT(wj, int(xv.y)),
+                                    dotPacked4x8EXT(wj, int(xv.z)), dotPacked4x8EXT(wj, int(xv.w)));
+                    }
+                    acc[t4] += (db * sXd[sb * 8u + t4]) * vec4(si);
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] += subgroupShuffleXor(acc[t4], 1u);
+    if (row_ok && kh == 0u) {
+        [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+            [[unroll]] for (uint c4 = 0u; c4 < 4u; ++c4) {
+                uint t = t4 * 4u + c4;
+                if (t < tn) outv[s_row[t] * pc.M + row] = s_wk[t] * acc[t4][c4];
+            }
+        }
+    }
+}

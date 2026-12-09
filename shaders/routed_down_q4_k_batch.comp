@@ -1,0 +1,120 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Expert-grouped Q4_K down proj for prefill: Dispatch (ceil(M/64), n_slots, ceil(B/32)).
+// One workgroup = 64 output rows x one 32-token chunk of one cached expert; thread lid owns row m0 + lid/2,
+// 32-k sub-blocks with parity lid&1 (split-K, merged by subgroupShuffleXor(.., 1)),
+// unpacks its 4-bit quants straight into int8 registers (min term via per-block x sums) and runs dotPacked4x8EXT against int8 activations
+// (moe_quant_act) staged in LDS. Token lists / route weights / int8 activations: moe scratch (binding 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };   // see moe_prep_q8.comp, moe_quant_act.comp
+layout(std430, binding = 3) writeonly buffer BufOut  { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, slot_stride, down_rel_off, K_use, B, pad0, pad1;
+} pc;
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
+    if (j < 4u) {
+        d = read_u8(sc_base + j) & 63u;
+        m = read_u8(sc_base + j + 4u) & 63u;
+    } else {
+        d = (read_u8(sc_base + j + 4u) & 0xFu) | ((read_u8(sc_base + j - 4u) >> 6u) << 4u);
+        m = (read_u8(sc_base + j + 4u) >> 4u)  | ((read_u8(sc_base + j) >> 6u) << 4u);
+    }
+}
+
+#define TN 32u
+#define KS 256u
+
+shared uint  s_row[TN];   // activation row bt*8+k
+shared float s_wk[TN];
+shared uvec4 sXq[(KS / 4u) * 8u];  // [kgroup4 * 8 + token / 4]
+shared vec4  sXd[(KS / 32u) * 8u]; // [kblock32 * 8 + token / 4]
+shared vec4  sXs[(KS / 32u) * 8u]; // scale * sum(q) per block, for the dmin * m term
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint n0 = gl_WorkGroupID.z * TN;
+
+    uint cnt = moe[slot];
+    if (cnt <= n0) return;   // uniform
+    uint tn = min(TN, cnt - n0);
+    if (lid < tn) {
+        s_row[lid] = moe[256u + slot * pc.B + n0 + lid];
+        s_wk[lid] = uintBitsToFloat(moe[256u + 256u * pc.B + slot * pc.B + n0 + lid]);
+    }
+    barrier();
+    uint H = pc.M, I = pc.K;
+    uint a0 = 256u + 512u * pc.B + pc.B * (H >> 2u) + pc.B * (H >> 5u);
+    uint ad_off = a0 + pc.B * 8u * (I >> 2u);
+    uint as_off = ad_off + pc.B * 8u * (I >> 5u);
+
+    uint kh  = lid & 1u;   // split-K half
+    uint row = gl_WorkGroupID.x * 64u + (lid >> 1u);
+    bool row_ok = row < pc.M;
+    uint nb = pc.K >> 8u;
+    uint rowoff = slot * pc.slot_stride + pc.down_rel_off + min(row, pc.M - 1u) * nb * 144u;
+
+    vec4 acc[8];
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] = vec4(0.0);
+
+    for (uint kk0 = 0u; kk0 < pc.K; kk0 += KS) {
+        for (uint i = lid; i < (KS / 4u) * tn; i += 128u) {
+            uint t = i / (KS / 4u), kg = i - t * (KS / 4u);
+            sXq[kg * 8u + (t >> 2u)][t & 3u] = moe[a0 + s_row[t] * (I >> 2u) + (kk0 >> 2u) + kg];
+        }
+        for (uint i = lid; i < (KS / 32u) * tn; i += 128u) {
+            uint t = i / (KS / 32u), kb = i - t * (KS / 32u);
+            sXd[kb * 8u + (t >> 2u)][t & 3u] = uintBitsToFloat(moe[ad_off + s_row[t] * (I >> 5u) + (kk0 >> 5u) + kb]);
+            sXs[kb * 8u + (t >> 2u)][t & 3u] = uintBitsToFloat(moe[as_off + s_row[t] * (I >> 5u) + (kk0 >> 5u) + kb]);
+        }
+        barrier();
+
+        for (uint i2 = 0u; i2 < KS / 64u; ++i2) {
+            uint sb = 2u * i2 + kh;
+            uint k   = kk0 + sb * 32u;
+            uint bo  = rowoff + (k >> 8u) * 144u;   // Q4_K: d,dmin | scales[12] | qs[128]
+            uint sub = (k >> 5u) & 7u;
+            vec2 dm  = unpackHalf2x16(w[bo >> 2u]);
+            uint sc, mn;
+            get_scale_min_k4(sub, bo + 4u, sc, mn);
+            float db = dm.x * float(sc);
+            float dmb = dm.y * float(mn);
+            // qs[(sub/2)*32 + i]: low nibble = sub-block 2c, high nibble = 2c+1 (q in 0..15 fits signed int8)
+            uint qbase = (bo + 16u + (sub >> 1u) * 32u) >> 2u;
+            uint sh = 4u * (sub & 1u);
+            uint wq[8];
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) wq[j] = (w[qbase + j] >> sh) & 0x0F0F0F0Fu;
+            [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+                if (t4 * 4u < tn) {
+                    ivec4 si = ivec4(0);
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                        uvec4 xv = sXq[(sb * 8u + j) * 8u + t4];
+                        int wj = int(wq[j]);
+                        si += ivec4(dotPacked4x8EXT(wj, int(xv.x)), dotPacked4x8EXT(wj, int(xv.y)),
+                                    dotPacked4x8EXT(wj, int(xv.z)), dotPacked4x8EXT(wj, int(xv.w)));
+                    }
+                    acc[t4] += (db * sXd[sb * 8u + t4]) * vec4(si) - dmb * sXs[sb * 8u + t4];
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] += subgroupShuffleXor(acc[t4], 1u);
+    if (row_ok && kh == 0u) {
+        [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+            [[unroll]] for (uint c4 = 0u; c4 < 4u; ++c4) {
+                uint t = t4 * 4u + c4;
+                if (t < tn) outv[s_row[t] * pc.M + row] = s_wk[t] * acc[t4][c4];
+            }
+        }
+    }
+}

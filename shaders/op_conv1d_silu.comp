@@ -1,0 +1,32 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Binding 0: conv_w (cdim * 4), Binding 1: conv_state (3 * cdim), Binding 2: qkv_in (cdim), Binding 3: conv_out (cdim)
+layout(std430, binding = 0) readonly  buffer BufW  { float cw[]; };
+layout(std430, binding = 1)           buffer BufSt { float st[]; };
+layout(std430, binding = 2) readonly  buffer BufIn { float qkv[]; };
+layout(std430, binding = 3) writeonly buffer BufOut{ float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint cdim;
+    uint w_off;
+    uint st_off;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.cdim) return;
+    uint wb = pc.w_off + c * 4u;
+    uint s0 = pc.st_off + 0u * pc.cdim + c;
+    uint s1 = pc.st_off + 1u * pc.cdim + c;
+    uint s2 = pc.st_off + 2u * pc.cdim + c;
+    float v0 = st[s0];
+    float v1 = st[s1];
+    float v2 = st[s2];
+    float v3 = qkv[c];
+    float acc = cw[wb + 0u] * v0 + cw[wb + 1u] * v1 + cw[wb + 2u] * v2 + cw[wb + 3u] * v3;
+    outv[c] = acc / (1.0 + exp(-acc));
+    st[s0] = v1;
+    st[s1] = v2;
+    st[s2] = v3;
+}
