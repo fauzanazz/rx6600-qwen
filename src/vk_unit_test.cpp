@@ -79,6 +79,8 @@ int main() {
         vk.print_memory_budget();
         bool ok = true;
         ok &= test_type(vk, GgmlType::F32,   64, 2048);
+        ok &= test_type(vk, GgmlType::F32,  257, 2048);
+        ok &= test_type(vk, GgmlType::F32,    7, 2046);
         ok &= test_type(vk, GgmlType::Q8_0,  64, 2048);
         ok &= test_type(vk, GgmlType::Q4_K,  64, 2048);
         ok &= test_type(vk, GgmlType::Q5_K,  64, 2048);

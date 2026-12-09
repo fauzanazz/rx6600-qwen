@@ -3,8 +3,10 @@
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer BufW { float w[]; };
-layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 0) readonly buffer BufW  { float w[]; };
+layout(std430, binding = 0) readonly buffer BufW4 { vec4 w4[]; };
+layout(std430, binding = 1) readonly buffer BufX  { float x[]; };
+layout(std430, binding = 1) readonly buffer BufX4 { vec4 x4[]; };
 layout(std430, binding = 2) buffer BufY { float y[]; };
 
 layout(push_constant) uniform PC {
@@ -22,8 +24,22 @@ void main() {
     uint base = pc.w_off_u32 + row * pc.K;
 
     float sum = 0.0;
-    for (uint i = tid; i < pc.K; i += 32u) {
-        sum += w[base + i] * x[i];
+    if (((base | pc.K) & 3u) == 0u) {
+        uint b4 = base >> 2u;
+        uint k4 = pc.K >> 2u;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        uint i = tid;
+        for (; i + 32u < k4; i += 64u) {
+            a0 = fma(w4[b4 + i], x4[i], a0);
+            a1 = fma(w4[b4 + i + 32u], x4[i + 32u], a1);
+        }
+        if (i < k4) a0 = fma(w4[b4 + i], x4[i], a0);
+        vec4 a = a0 + a1;
+        sum = (a.x + a.y) + (a.z + a.w);
+    } else {
+        for (uint i = tid; i < pc.K; i += 32u) {
+            sum += w[base + i] * x[i];
+        }
     }
 
     float tot = subgroupClusteredAdd(sum, 32u) * pc.scale;

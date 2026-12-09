@@ -831,6 +831,8 @@ struct VkBackend {
                 for (auto& kv : prof_ms) {
                     std::string name = "?";
                     for (auto& np : op_pipes) if (np.second == kv.first) { name = np.first; break; }
+                    for (auto& np : pipelines) if (np.second == kv.first) name = "matvec_type" + std::to_string(np.first);
+                    for (auto& np : fused_pipelines) if (np.second == kv.first) name = "fused_swiglu_type" + std::to_string(np.first);
                     rows.push_back(std::make_pair(kv.second, name));
                 }
                 std::sort(rows.begin(), rows.end());

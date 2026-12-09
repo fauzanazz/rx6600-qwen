@@ -32,15 +32,10 @@ layout(push_constant) uniform PC {
 shared float s_probs[256];
 shared int   s_slot[256];
 shared float s_sub[8];
-
-void insert(inout float w[8], inout int id[8], float p, int v, uint K) {
-    if (p <= w[K - 1u]) return;
-    w[K - 1u] = p; id[K - 1u] = v;
-    for (int j = int(K) - 1; j > 0 && w[j] > w[j - 1]; --j) {
-        float tw = w[j]; w[j] = w[j - 1]; w[j - 1] = tw;
-        int ti = id[j]; id[j] = id[j - 1]; id[j - 1] = ti;
-    }
-}
+shared int   s_eid[8];
+shared int   s_cid[8];
+shared vec4  s_p4[64];
+shared vec4  s_c4[64];
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -65,27 +60,48 @@ void main() {
     float gsum = 0.0;
     for (uint s = 0u; s < gl_NumSubgroups; ++s) gsum += s_sub[s];
 
-    s_probs[tid] = ex / gsum;
-    s_slot[tid]  = exp_map[pc.map_off + tid];
+    float p = ex / gsum;
+    int slot = exp_map[pc.map_off + tid];
+    s_probs[tid] = p;
+    s_slot[tid]  = slot;
+    s_p4[tid >> 2u][tid & 3u] = p;
+    s_c4[tid >> 2u][tid & 3u] = slot >= 0 ? p : -1.0;
+    if (tid < 8u) { s_eid[tid] = -1; s_cid[tid] = -1; }
     barrier();
 
-    // 3. Thread 0 picks the exact and the cached top-K, then writes route, sh_scale and record
+    const uint K = pc.K_use;
+    const vec4 pv = vec4(p);
+    const uvec4 tv = uvec4(tid);
+    uvec4 e_acc = uvec4(0u), c_acc = uvec4(0u);
+    for (uint i = 0u; i < 64u; ++i) {
+        uvec4 before = uvec4(lessThan(uvec4(4u * i) + uvec4(0u, 1u, 2u, 3u), tv));
+        vec4 q = s_p4[i];
+        vec4 qc = s_c4[i];
+        e_acc += uvec4(greaterThan(q, pv)) | (uvec4(equal(q, pv)) & before);
+        c_acc += uvec4(greaterThan(qc, pv)) | (uvec4(equal(qc, pv)) & before);
+    }
+    uint e_rank = e_acc.x + e_acc.y + e_acc.z + e_acc.w;
+    uint c_rank = c_acc.x + c_acc.y + c_acc.z + c_acc.w;
+    if (e_rank < K) s_eid[e_rank] = int(tid);
+    if (slot >= 0 && c_rank < K) s_cid[c_rank] = int(tid);
+    barrier();
+
     if (tid == 0u) {
-        const uint K = pc.K_use;
         float sh_logit = rlog[loff + 256u];
         rout[roff + 16u] = 1.0 / (1.0 + exp(-sh_logit));
         float ew[8], cw[8];
         int   eid[8], cslot[8];
-        for (uint k = 0u; k < 8u; ++k) { ew[k] = -1.0; eid[k] = -1; cw[k] = -1.0; cslot[k] = 0; }
-        for (uint e = 0u; e < 256u; ++e) {
-            float p = s_probs[e];
-            insert(ew, eid, p, int(e), K);
-            if (s_slot[e] >= 0) insert(cw, cslot, p, s_slot[e], K);
+        for (uint k = 0u; k < 8u; ++k) {
+            eid[k] = s_eid[k];
+            ew[k] = eid[k] >= 0 ? s_probs[eid[k]] : -1.0;
+            int c = s_cid[k];
+            cw[k] = c >= 0 ? s_probs[c] : -1.0;
+            cslot[k] = c >= 0 ? s_slot[c] : 0;
         }
         float esum = 0.0;
-        for (uint k = 0u; k < K; ++k) esum += ew[k];
+        for (uint k = 0u; k < 8u; ++k) if (k < K) esum += ew[k];
         float miss = 0.0;
-        for (uint k = 0u; k < K; ++k) { ew[k] /= esum; if (s_slot[eid[k]] < 0) miss += ew[k]; }
+        for (uint k = 0u; k < 8u; ++k) if (k < K) { ew[k] /= esum; if (s_slot[eid[k]] < 0) miss += ew[k]; }
         bool cpu = pc.thr < 1.0 && miss > pc.thr;
 
         float dropped = 0.0;
@@ -114,7 +130,7 @@ void main() {
             }
         } else {
             float wsum = 0.0;
-            for (uint k = 0u; k < K; ++k) wsum += max(cw[k], 0.0);
+            for (uint k = 0u; k < 8u; ++k) if (k < K) wsum += max(cw[k], 0.0);
             float inv = (wsum > 0.0) ? (1.0 / wsum) : 0.0;
             for (uint k = 0u; k < 8u; ++k) {
                 rout[roff + k]      = uintBitsToFloat(uint(cslot[k]));
