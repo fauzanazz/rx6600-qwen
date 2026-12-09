@@ -327,7 +327,7 @@ struct GpuGraph {
         buf_moe        = mk_dev(256u + (size_t)PREFILL_B * (512u + H / 4u + H / 32u + 8u * (I / 4u + I / 16u)));
         buf_routed_out = mk_dev((size_t)PREFILL_B * 8u * H);
         buf_xq         = mk_dev((size_t)XQ_DS_OFF + (size_t)PREFILL_B * 4096u / 16u);
-        buf_attn_part  = mk_dev(16u * 32u * 256u + 1024u); // split-K attention partials (S_MAX=32)
+        buf_attn_part  = mk_dev(16u * 64u * 256u + 2048u);
         // Hybrid MoE: readback of hnorm [PREFILL_B*H] + route records [PREFILL_B*32] (host cached),
         // and the CPU expert output that the GPU adds into h (host coherent, read by the shader over PCIe).
         auto mk_host = [&](size_t floats, VkBufferUsageFlags usage) {
@@ -1113,14 +1113,11 @@ struct GpuGraph {
                 vk.cmd_barrier();
 
                 // Split-K attention: pass 1 computes per-chunk partials, pass 2 merges them.
-                // Chunk sizing targets ~256 serial iterations/lane (wave64): more chunks at long
-                // ctx turns attention from latency-bound serial scan into parallel work.
                 uint32_t total_pos = pos + 1u;
-                uint32_t nsplit = (total_pos + 1023u) / 1024u;
-                if (nsplit > 32u) nsplit = 32u;
+                uint32_t nsplit = std::min(64u, (total_pos + 63u) / 64u);
                 uint32_t chunk = (total_pos + nsplit - 1u) / nsplit;
                 FullPC fpc{pos, kv_cap, 8192u, 8192u + 512u, g.kv_cache_off, g.qk_norm_off, cfg.rms_eps, cfg.rope_theta, chunk};
-                vk.cmd_dispatch(p_full, vk.pipe_layout_fused, ds_full_attn_split, &fpc, sizeof(fpc), 16, nsplit, 1);
+                vk.cmd_dispatch(p_full, vk.pipe_layout_fused, ds_full_attn_split, &fpc, sizeof(fpc), 2, nsplit, 1);
                 vk.cmd_barrier();
                 uint32_t mpc = nsplit;
                 vk.cmd_dispatch(p_merge, vk.pipe_layout_fused, ds_full_attn_merge, &mpc, sizeof(mpc), 16);
