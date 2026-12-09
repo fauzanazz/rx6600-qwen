@@ -99,6 +99,7 @@ struct VkBackend {
     PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
     PFN_vkCmdDispatch vkCmdDispatch = nullptr;
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer = nullptr;
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
     PFN_vkQueueSubmit vkQueueSubmit = nullptr;
     PFN_vkQueueWaitIdle vkQueueWaitIdle = nullptr;
@@ -111,6 +112,10 @@ struct VkBackend {
     PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
     PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
     PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2 = nullptr;
+    // Device-uncached host memory (VK_AMD_device_coherent_memory) + memory-model atomics at device
+    // scope: shaders and the host can hand data back and forth inside one submit (hybrid MoE decode).
+    bool has_host_sync = false;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -186,6 +191,7 @@ struct VkBackend {
         LOAD_VK(vkGetPhysicalDeviceProperties);
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties);
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties2);
+        LOAD_VK(vkGetPhysicalDeviceFeatures2);
         LOAD_VK(vkGetPhysicalDeviceQueueFamilyProperties);
         LOAD_VK(vkCreateDevice);
         LOAD_VK(vkDestroyDevice);
@@ -221,6 +227,7 @@ struct VkBackend {
         LOAD_VK(vkCmdPushConstants);
         LOAD_VK(vkCmdDispatch);
         LOAD_VK(vkCmdCopyBuffer);
+        LOAD_VK(vkCmdUpdateBuffer);
         LOAD_VK(vkCmdPipelineBarrier);
         LOAD_VK(vkQueueSubmit);
         LOAD_VK(vkQueueWaitIdle);
@@ -270,20 +277,36 @@ struct VkBackend {
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr);
         std::vector<VkExtensionProperties> exts(ext_cnt);
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data());
-        bool has_idot = false;
-        for (auto& e : exts) if (std::string(e.extensionName) == VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) has_idot = true;
+        bool has_idot = false, has_coh = false;
+        for (auto& e : exts) {
+            if (std::string(e.extensionName) == VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) has_idot = true;
+            if (std::string(e.extensionName) == VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME) has_coh = true;
+        }
         if (!has_idot) throw std::runtime_error("GPU lacks VK_KHR_shader_integer_dot_product (needed by MoE int8 kernels)");
-        const char* dev_exts[] = { VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME };
+        const char* dev_exts[] = { VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME };
         VkPhysicalDeviceShaderIntegerDotProductFeatures idot{};
         idot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
         idot.shaderIntegerDotProduct = VK_TRUE;
+        VkPhysicalDeviceCoherentMemoryFeaturesAMD cohf{};
+        cohf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD;
+        VkPhysicalDeviceVulkanMemoryModelFeatures vmm{};
+        vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+        vmm.pNext = &cohf;
+        if (has_coh) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &vmm;
+            vkGetPhysicalDeviceFeatures2(phys, &f2);  // fills vmm + cohf; enabling every supported bit is valid
+            has_host_sync = cohf.deviceCoherentMemory && vmm.vulkanMemoryModel && vmm.vulkanMemoryModelDeviceScope;
+        }
+        if (has_host_sync) idot.pNext = &vmm;
 
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &idot;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = has_host_sync ? 2 : 1;
         dci.ppEnabledExtensionNames = dev_exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, queue_family, 0, &queue);
@@ -413,6 +436,7 @@ struct VkBackend {
         try_op("op_full_attn", true);
         try_op("op_full_attn_merge", true);
         try_op("op_router_topk", true);
+        if (has_host_sync) try_op("moe_hostsync", true);
         try_op("routed_swiglu_iq3_s", true);
         try_op("routed_down_q4_k", true);
         try_op("routed_down_iq3_s", true);

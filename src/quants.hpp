@@ -452,4 +452,330 @@ inline float vec_dot(GgmlType type, const uint8_t* w, const float* x, size_t n) 
     return sum;
 }
 
+// ---- int8 activation path for CPU experts (ggml block_q8_K layout, AVX2 dots ported from ggml) ----
+struct BlockQ8K {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];  // sums of qs in groups of 16 (Q4_K mins)
+};
+
+// x[n] (n % 256 == 0) -> n/256 blocks, symmetric scale amax/127 so |q| <= 127 (sign flips cannot overflow)
+inline void quantize_row_q8k(const float* x, BlockQ8K* y, size_t n) {
+    for (size_t i = 0; i < n / 256; ++i, x += 256) {
+        float amax = 0.f;
+        for (int j = 0; j < 256; ++j) amax = std::max(amax, std::fabs(x[j]));
+        const float id = amax > 0.f ? 127.f / amax : 0.f;
+        y[i].d = amax / 127.f;
+#ifdef __AVX2__
+        const __m256 vid = _mm256_set1_ps(id);
+        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for (int j = 0; j < 256; j += 32) {
+            __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j +  0), vid));
+            __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j +  8), vid));
+            __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j + 16), vid));
+            __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j + 24), vid));
+            i0 = _mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3));
+            _mm256_storeu_si256((__m256i*)(y[i].qs + j), _mm256_permutevar8x32_epi32(i0, perm));
+        }
+#else
+        for (int j = 0; j < 256; ++j) y[i].qs[j] = (int8_t)std::nearbyint(x[j] * id);
+#endif
+        for (int g = 0; g < 16; ++g) {
+            int s = 0;
+            for (int j = 0; j < 16; ++j) s += y[i].qs[16 * g + j];
+            y[i].bsums[g] = (int16_t)s;
+        }
+    }
+}
+
+#ifdef __AVX2__
+inline float hsum_f32x8(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+}
+#endif
+
+#ifdef __AVX2__
+// IQ3_S sub-blocks 2p, 2p+1 of one block: grid magnitudes g1, g2 (unsigned bytes) and sign masks s1, s2 (0xFF = negative)
+inline void iq3s_decode64(const BlockIQ3_S& b, int p, __m256i& g1, __m256i& g2, __m256i& s1, __m256i& s2) {
+    alignas(32) static constexpr uint8_t k_mask1[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                                        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
+    alignas(32) static constexpr uint8_t k_mask2[32] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+                                                        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    const __m256i mask1 = _mm256_load_si256((const __m256i*)k_mask1);
+    const __m256i mask2 = _mm256_load_si256((const __m256i*)k_mask2);
+    const __m256i idx_shift = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
+    const __m256i idx_mask = _mm256_set1_epi32(256);
+    alignas(32) uint32_t idx[16];
+    const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(b.qs + 16 * p)));
+    const __m256i h0 = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(b.qh[2 * p + 0]), idx_shift), idx_mask);
+    const __m256i h1 = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(b.qh[2 * p + 1]), idx_shift), idx_mask);
+    _mm256_store_si256((__m256i*)idx,       _mm256_or_si256(h0, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(idx_l))));
+    _mm256_store_si256((__m256i*)(idx + 8), _mm256_or_si256(h1, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(idx_l, 1))));
+    g1 = _mm256_set_epi32(iq3s_grid[idx[7]], iq3s_grid[idx[6]], iq3s_grid[idx[5]], iq3s_grid[idx[4]],
+                          iq3s_grid[idx[3]], iq3s_grid[idx[2]], iq3s_grid[idx[1]], iq3s_grid[idx[0]]);
+    g2 = _mm256_set_epi32(iq3s_grid[idx[15]], iq3s_grid[idx[14]], iq3s_grid[idx[13]], iq3s_grid[idx[12]],
+                          iq3s_grid[idx[11]], iq3s_grid[idx[10]], iq3s_grid[idx[9]], iq3s_grid[idx[8]]);
+    uint32_t s4;
+    std::memcpy(&s4, b.signs + 8 * p, 4);
+    s1 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)s4), mask1), mask2), mask2);
+    std::memcpy(&s4, b.signs + 8 * p + 4, 4);
+    s2 = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)s4), mask1), mask2), mask2);
+}
+#endif
+
+// dot(quantized weight row, Q8_K activations), n % 256 == 0
+inline float vec_dot_q8k(GgmlType type, const uint8_t* w, const BlockQ8K* y, size_t n) {
+    const size_t nb = n / 256;
+#ifdef __AVX2__
+    if (type == GgmlType::IQ3_S) {
+        const BlockIQ3_S* x = (const BlockIQ3_S*)w;
+        __m256 accf = _mm256_setzero_ps();
+        for (size_t i = 0; i < nb; ++i) {
+            __m256i sumi = _mm256_setzero_si256();
+            for (int p = 0; p < 4; ++p) {
+                __m256i g1, g2, s1, s2;
+                iq3s_decode64(x[i], p, g1, g2, s1, s2);
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)(y[i].qs + 64 * p));
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)(y[i].qs + 64 * p + 32));
+                const int16_t ls1 = (int16_t)(2 * (x[i].scales[p] & 0xF) + 1);
+                const int16_t ls2 = (int16_t)(2 * (x[i].scales[p] >> 4) + 1);
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(g1, _mm256_sub_epi8(_mm256_xor_si256(s1, q8_1), s1)), _mm256_set1_epi16(ls1)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(g2, _mm256_sub_epi8(_mm256_xor_si256(s2, q8_2), s2)), _mm256_set1_epi16(ls2)));
+            }
+            accf = _mm256_fmadd_ps(_mm256_set1_ps(fp16_to_fp32(x[i].d) * y[i].d), _mm256_cvtepi32_ps(sumi), accf);
+        }
+        return hsum_f32x8(accf);
+    }
+    if (type == GgmlType::Q4_K) {
+        const __m256i m4 = _mm256_set1_epi8(0xF);
+        const BlockQ4_K* x = (const BlockQ4_K*)w;
+        __m256 acc = _mm256_setzero_ps();
+        float accm = 0.f;
+        for (size_t i = 0; i < nb; ++i) {
+            const uint8_t* q4 = x[i].qs;
+            const int8_t* q8 = y[i].qs;
+            const int16_t* bs = y[i].bsums;
+            __m256i sumi = _mm256_setzero_si256();
+            int summ = 0;
+            for (int j = 0; j < 4; ++j) {
+                uint8_t sc1, m1, sc2, m2;
+                get_scale_min_k4(2 * j + 0, x[i].scales, sc1, m1);
+                get_scale_min_k4(2 * j + 1, x[i].scales, sc2, m2);
+                summ += m1 * (bs[4 * j + 0] + bs[4 * j + 1]) + m2 * (bs[4 * j + 2] + bs[4 * j + 3]);
+                const __m256i q4b = _mm256_loadu_si256((const __m256i*)q4); q4 += 32;
+                const __m256i pl = _mm256_maddubs_epi16(_mm256_and_si256(q4b, m4), _mm256_loadu_si256((const __m256i*)q8)); q8 += 32;
+                const __m256i ph = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q4b, 4), m4), _mm256_loadu_si256((const __m256i*)q8)); q8 += 32;
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(pl, _mm256_set1_epi16(sc1)));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(ph, _mm256_set1_epi16(sc2)));
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(fp16_to_fp32(x[i].d) * y[i].d), _mm256_cvtepi32_ps(sumi), acc);
+            accm += fp16_to_fp32(x[i].dmin) * y[i].d * (float)summ;
+        }
+        return hsum_f32x8(acc) - accm;
+    }
+#endif
+    // other types: dequantize each 256-block and dot it with the int8 activations
+    alignas(32) float buf[256];
+    const size_t bb = ggml_type_byte_size(type) * (256 / ggml_type_block_size(type));
+    float sum = 0.f;
+    for (size_t i = 0; i < nb; ++i) {
+        dequantize_row(type, w + i * bb, buf, 256);
+        float s = 0.f;
+        for (int j = 0; j < 256; ++j) s += buf[j] * (float)y[i].qs[j];
+        sum += s * y[i].d;
+    }
+    return sum;
+}
+
+// ---- Q4S: lossless 4-bit re-encoding of IQ3_S for CPU dots ----
+// An IQ3_S weight is d * ls * v, ls = 2*scale+1 per 32 weights, v = ±grid in {±1, ±3, .., ±15}.
+// Q4S stores q = (v + 15) / 2 as a nibble (v = 2q - 15), so a dot needs one maddubs per 32
+// weights instead of 8 grid lookups: ~1.3x the bytes of IQ3_S, but no longer compute-bound.
+struct BlockQ4S {
+    float d;
+    int8_t ls[8];     // 2*scale+1 per 32-weight sub-block
+    uint8_t qs[128];  // 32 bytes per sub-block pair (2p, 2p+1): low nibble = weight k of 2p, high = weight k of 2p+1
+};
+static_assert(sizeof(BlockQ4S) == 140, "BlockQ4S size");
+
+inline void transcode_iq3s_q4s(const BlockIQ3_S* x, BlockQ4S* y, size_t nb) {
+    for (size_t i = 0; i < nb; ++i) {
+        const BlockIQ3_S& b = x[i];
+        BlockQ4S& o = y[i];
+        o.d = fp16_to_fp32(b.d);
+        for (int ib = 0; ib < 8; ++ib) o.ls[ib] = (int8_t)(1 + 2 * ((b.scales[ib / 2] >> 4 * (ib & 1)) & 0xF));
+#ifdef __AVX2__
+        const __m256i m7 = _mm256_set1_epi8(7), m8 = _mm256_set1_epi8(8), m15 = _mm256_set1_epi8(15);
+        for (int p = 0; p < 4; ++p) {
+            __m256i g1, g2, s1, s2;
+            iq3s_decode64(b, p, g1, g2, s1, s2);
+            // g odd in 1..15: q = (g >> 1) ^ 8 for +g, (g >> 1) ^ 7 for -g (s = 0xFF)
+            const __m256i q1 = _mm256_xor_si256(_mm256_xor_si256(_mm256_and_si256(_mm256_srli_epi16(g1, 1), m7), m8), _mm256_and_si256(s1, m15));
+            const __m256i q2 = _mm256_xor_si256(_mm256_xor_si256(_mm256_and_si256(_mm256_srli_epi16(g2, 1), m7), m8), _mm256_and_si256(s2, m15));
+            _mm256_storeu_si256((__m256i*)(o.qs + 32 * p), _mm256_or_si256(q1, _mm256_slli_epi16(q2, 4)));
+        }
+#else
+        int8_t v[256];
+        for (int ib = 0; ib < 8; ++ib)
+            for (int l = 0; l < 4; ++l)
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t g = iq3s_grid[b.qs[8 * ib + 2 * l + h] | ((b.qh[ib] << (8 - 2 * l - h)) & 256)];
+                    for (int j = 0; j < 4; ++j) {
+                        const int m = (int)((g >> 8 * j) & 0xFF);
+                        v[32 * ib + 8 * l + 4 * h + j] = (int8_t)(((b.signs[4 * ib + l] >> (4 * h + j)) & 1) ? -m : m);
+                    }
+                }
+        for (int p = 0; p < 4; ++p)
+            for (int k = 0; k < 32; ++k)
+                o.qs[32 * p + k] = (uint8_t)(((v[64 * p + k] + 15) >> 1) | (((v[64 * p + 32 + k] + 15) >> 1) << 4));
+#endif
+    }
+}
+
+// dot(Q4S row, Q8_K activations) over nb 256-blocks; equals vec_dot_q8k on the source IQ3_S row:
+// sum ls * v * y = 2 * sum ls * q * y - 15 * sum ls * ysum, ysum per 32 from the Q8_K bsums.
+inline float vec_dot_q4s_q8k(const BlockQ4S* x, const BlockQ8K* y, size_t nb) {
+#ifdef __AVX2__
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256 accf = _mm256_setzero_ps();
+    for (size_t i = 0; i < nb; ++i) {
+        __m256i acc = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i q = _mm256_loadu_si256((const __m256i*)(x[i].qs + 32 * p));
+            const __m256i y1 = _mm256_loadu_si256((const __m256i*)(y[i].qs + 64 * p));
+            const __m256i y2 = _mm256_loadu_si256((const __m256i*)(y[i].qs + 64 * p + 32));
+            const __m256i p1 = _mm256_maddubs_epi16(_mm256_and_si256(q, m4), y1);
+            const __m256i p2 = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q, 4), m4), y2);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p1, _mm256_set1_epi16(x[i].ls[2 * p])));
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p2, _mm256_set1_epi16(x[i].ls[2 * p + 1])));
+        }
+        const __m128i ls = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)x[i].ls));
+        const __m256i lsd = _mm256_set_m128i(_mm_unpackhi_epi16(ls, ls), _mm_unpacklo_epi16(ls, ls));  // ls[k] at 2k, 2k+1
+        const __m256i corr = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)y[i].bsums), lsd);
+        const __m256i v = _mm256_sub_epi32(_mm256_slli_epi32(acc, 1), _mm256_sub_epi32(_mm256_slli_epi32(corr, 4), corr));
+        accf = _mm256_fmadd_ps(_mm256_set1_ps(x[i].d * y[i].d), _mm256_cvtepi32_ps(v), accf);
+    }
+    return hsum_f32x8(accf);
+#else
+    float sum = 0.f;
+    for (size_t i = 0; i < nb; ++i) {
+        int32_t si = 0;
+        for (int p = 0; p < 4; ++p)
+            for (int k = 0; k < 32; ++k) {
+                const uint8_t q = x[i].qs[32 * p + k];
+                si += x[i].ls[2 * p] * (2 * (q & 15) - 15) * y[i].qs[64 * p + k];
+                si += x[i].ls[2 * p + 1] * (2 * (q >> 4) - 15) * y[i].qs[64 * p + 32 + k];
+            }
+        sum += x[i].d * y[i].d * (float)si;
+    }
+    return sum;
+#endif
+}
+
+// One weight row dotted with several Q8_K vectors (prefill: one expert, many tokens). With reuse,
+// IQ3_S / Q4S rows are unpacked once to signed int8 + per-32 scales, because the grid decode costs
+// more than the int8 dot itself; other types and single dots read the row in place.
+struct RowDot {
+    GgmlType type = GgmlType::F32;
+    const uint8_t* src = nullptr;
+    size_t n = 0;
+    bool unpacked = false;
+    std::vector<int8_t> w;   // signed weights (|w| <= 15)
+    std::vector<int16_t> ls; // 2*scale+1 per 32
+    std::vector<float> d;    // per 256
+    const BlockQ4S* q4 = nullptr;  // Q4S source (set_q4s)
+
+    void set_q4s(const BlockQ4S* x, size_t n_, bool reuse) {
+        q4 = x; n = n_; unpacked = reuse;
+        if (!reuse) return;
+        w.resize(n); ls.resize(n / 32); d.resize(n / 256);
+        for (size_t i = 0; i < n / 256; ++i) {
+            d[i] = x[i].d;
+            for (int k = 0; k < 8; ++k) ls[8 * i + k] = x[i].ls[k];
+#ifdef __AVX2__
+            // prefill unpacks every row it uses: with the scalar loop, its CPU experts were ~1.7x slower than with IQ3_S rows
+            const __m256i m4 = _mm256_set1_epi8(15);
+            for (int p = 0; p < 4; ++p) {
+                const __m256i q = _mm256_loadu_si256((const __m256i*)(x[i].qs + 32 * p));
+                const __m256i lo = _mm256_and_si256(q, m4), hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+                _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p),      _mm256_sub_epi8(_mm256_add_epi8(lo, lo), m4));
+                _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p + 32), _mm256_sub_epi8(_mm256_add_epi8(hi, hi), m4));
+            }
+#else
+            for (int p = 0; p < 4; ++p)
+                for (int k = 0; k < 32; ++k) {
+                    const uint8_t q = x[i].qs[32 * p + k];
+                    w[256 * i + 64 * p + k]      = (int8_t)(2 * (q & 15) - 15);
+                    w[256 * i + 64 * p + 32 + k] = (int8_t)(2 * (q >> 4) - 15);
+                }
+#endif
+        }
+    }
+
+    void set(GgmlType t, const uint8_t* s, size_t n_, bool reuse) {
+        type = t; src = s; n = n_; q4 = nullptr;
+        unpacked = reuse && t == GgmlType::IQ3_S;
+        if (!unpacked) return;
+        w.resize(n); ls.resize(n / 32); d.resize(n / 256);
+        const BlockIQ3_S* x = (const BlockIQ3_S*)s;
+        for (size_t i = 0; i < n / 256; ++i) {
+            d[i] = fp16_to_fp32(x[i].d);
+            for (int p = 0; p < 4; ++p) {
+                ls[8 * i + 2 * p + 0] = (int16_t)(2 * (x[i].scales[p] & 0xF) + 1);
+                ls[8 * i + 2 * p + 1] = (int16_t)(2 * (x[i].scales[p] >> 4) + 1);
+#ifdef __AVX2__
+                __m256i g1, g2, s1, s2;
+                iq3s_decode64(x[i], p, g1, g2, s1, s2);
+                _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p),      _mm256_sub_epi8(_mm256_xor_si256(s1, g1), s1));
+                _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p + 32), _mm256_sub_epi8(_mm256_xor_si256(s2, g2), s2));
+#else
+                for (int h = 0; h < 2; ++h) {  // sub-block 2p+h
+                    const int sb = 2 * p + h;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* qs = x[i].qs + 8 * sb + 2 * l;
+                        const uint32_t g[2] = {iq3s_grid[qs[0] | ((x[i].qh[sb] << (8 - 2 * l)) & 256)],
+                                               iq3s_grid[qs[1] | ((x[i].qh[sb] << (7 - 2 * l)) & 256)]};
+                        const uint8_t sg = x[i].signs[4 * sb + l];
+                        for (int j = 0; j < 8; ++j)
+                            w[256 * i + 32 * sb + 8 * l + j] = (int8_t)(((g[j / 4] >> (8 * (j % 4))) & 0xFF) * ((sg >> j) & 1 ? -1 : 1));
+                    }
+                }
+#endif
+            }
+        }
+    }
+
+    float dot(const BlockQ8K* y) const {
+        if (!unpacked) return q4 ? vec_dot_q4s_q8k(q4, y, n / 256) : vec_dot_q8k(type, src, y, n);
+        float sum = 0.f;
+#ifdef __AVX2__
+        __m256 acc = _mm256_setzero_ps();
+        for (size_t i = 0; i < n / 256; ++i) {
+            __m256i sumi = _mm256_setzero_si256();
+            for (int k = 0; k < 8; ++k) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i*)(w.data() + 256 * i + 32 * k));
+                const __m256i qv = _mm256_loadu_si256((const __m256i*)(y[i].qs + 32 * k));
+                const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(qv, wv));
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p16, _mm256_set1_epi16(ls[8 * i + k])));
+            }
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(d[i] * y[i].d), _mm256_cvtepi32_ps(sumi), acc);
+        }
+        sum = hsum_f32x8(acc);
+#else
+        for (size_t i = 0; i < n / 256; ++i) {
+            int si = 0;
+            for (int k = 0; k < 8; ++k) {
+                int t = 0;
+                for (int j = 0; j < 32; ++j) t += w[256 * i + 32 * k + j] * y[i].qs[32 * k + j];
+                si += t * ls[8 * i + k];
+            }
+            sum += d[i] * y[i].d * (float)si;
+        }
+#endif
+        return sum;
+    }
+};
+
 } // namespace q35

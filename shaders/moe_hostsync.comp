@@ -1,0 +1,53 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+
+// Hybrid MoE decode: GPU <-> host handoff inside one submit (GpuGraph::forward_token).
+// HostOut / HostIn live in device-uncached host-visible memory (VK_AMD_device_coherent_memory),
+// so the host sees GPU stores and the GPU sees host stores while the command buffer runs.
+//   mode 0 publish (1 workgroup): copy the route record (and hnorm if the token has CPU experts)
+//          to this layer's HostOut slot, then release oflag = seq.
+//   mode 1 wait (1 workgroup): if the token has CPU experts, spin until the host releases
+//          iflag >= seq. After max_iter polls it counts a timeout in oerr; once oerr != 0 every
+//          later wait and add of the submit is skipped (the host then falls back to fences).
+//   mode 2 add (N / 256 workgroups): h += CPU expert output, unless skipped as above.
+// Read HostIn only in a dispatch after the wait (a pipeline barrier in between): a load in the
+// waiting dispatch itself can hit a stale L0 line on the other CU of the WGP.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Rec { float rec[]; };   // router logits + route records
+layout(std430, binding = 1) buffer Vec { float v[]; };              // hnorm (publish) or h (add)
+layout(std430, binding = 2) buffer HostOut { uint oflag; uint oerr; uint opad[62]; float odata[]; };
+layout(std430, binding = 3) buffer HostIn  { uint iflag; uint ipad[63]; float idata[]; };
+
+layout(push_constant) uniform PC {
+    uint mode;
+    uint seq;
+    uint rec_off;   // route record of token 0
+    uint slot_off;  // HostOut slot of this layer, floats from odata[0]
+    uint N;         // hidden size
+    uint max_iter;
+} pc;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    bool cpu = rec[pc.rec_off + 24u] != 0.0;
+    if (pc.mode == 0u) {
+        if (tid < 32u) odata[pc.slot_off + tid] = rec[pc.rec_off + tid];
+        if (cpu) for (uint k = tid; k < pc.N; k += 256u) odata[pc.slot_off + 32u + k] = v[k];
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        if (tid == 0u)
+            atomicStore(oflag, pc.seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+    } else if (pc.mode == 1u) {
+        if (tid != 0u || !cpu) return;
+        if (atomicLoad(oerr, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != 0u) return;
+        uint it = 0u;
+        while (atomicLoad(iflag, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) < pc.seq) {
+            if (++it >= pc.max_iter) { atomicAdd(oerr, 1u); break; }
+        }
+    } else {
+        if (!cpu || atomicLoad(oerr, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire | gl_SemanticsMakeVisible) != 0u) return;
+        uint i = gl_GlobalInvocationID.x;
+        if (i < pc.N) v[i] += idata[i];
+    }
+}

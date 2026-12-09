@@ -54,7 +54,7 @@ Because Windows WDDM reserves part of physical VRAM, `--vram-limit-mb` defaults 
 | Quantized MatVec (decode) | `matvec_f32.comp`, `matvec_q8_0.comp`, `matvec_q4_k.comp`, `matvec_q5_k.comp`, `matvec_q6_k.comp`, `matvec_iq3_s.comp`, `matvec_q4_fast.comp` |
 | Tiled & Int8 GEMM (prefill) | `gemm_f32.comp`, `gemm_q8_0.comp`, `gemm_q4_k.comp`, `gemm_q5_k.comp`, `gemm_q6_k.comp`, `gemm_iq3_s.comp`, `gemm_i8.comp`, `gemm_q4_i8.comp`, `quant_x_q8.comp` |
 | Fused SwiGLU | `fused_swiglu_q8_0.comp`, `fused_swiglu_q4_k.comp`, `fused_swiglu_iq3_s.comp`, `gemm_swiglu_q8_0.comp`, `gemm_swiglu_q4_k.comp` |
-| Routed MoE | `op_router_topk.comp`, `moe_prep_q8.comp`, `moe_quant_act.comp`, `routed_swiglu_iq3_s.comp`, `routed_swiglu_iq3_s_batch.comp`, `routed_down_iq3_s.comp`, `routed_down_iq3_s_batch.comp`, `routed_down_q4_k.comp`, `routed_down_q4_k_batch.comp`, `op_reduce_routed.comp` |
+| Routed MoE | `op_router_topk.comp`, `moe_hostsync.comp`, `moe_prep_q8.comp`, `moe_quant_act.comp`, `routed_swiglu_iq3_s.comp`, `routed_swiglu_iq3_s_batch.comp`, `routed_down_iq3_s.comp`, `routed_down_iq3_s_batch.comp`, `routed_down_q4_k.comp`, `routed_down_q4_k_batch.comp`, `op_reduce_routed.comp` |
 | Gated DeltaNet (Linear Attn) | `op_conv1d_silu.comp`, `op_conv1d_silu_batch.comp`, `op_gdn_step.comp`, `op_gdn_prep_batch.comp`, `op_gdn_step_batch.comp`, `op_gdn_out_batch.comp` |
 | Full Attention | `op_full_attn_kv_write.comp`, `op_full_attn.comp`, `op_full_attn_merge.comp`, `op_full_attn_batch.comp` |
 | Elementwise & Utility | `op_rmsnorm.comp`, `op_add.comp`, `op_argmax.comp`, `iq3s_grid.glsl` |

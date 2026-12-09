@@ -14,6 +14,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+#include <immintrin.h>
 
 #include "gguf.hpp"
 #include "quants.hpp"
@@ -101,57 +102,67 @@ struct LayerState {
     std::vector<float> ssm_state;
 };
 
+// Workers spin for up to kSpin after a job before they sleep: hybrid MoE decode launches two short
+// jobs per layer, and a condition-variable wake-up per launch cost more than the job itself.
+// wait() returns once every task is done; a worker that checked in late is waited for by the
+// next launch() before fn is replaced. Single caller: launch() then wait().
 struct ThreadPool {
+    static constexpr auto kSpin = std::chrono::milliseconds(3);
     std::vector<std::thread> workers;
     std::mutex mtx;
-    std::condition_variable cv_work, cv_done;
+    std::condition_variable cv_work;
     std::function<void(size_t)> fn;
     size_t count = 0;
-    std::atomic<size_t> next{0};
-    size_t remaining = 0;
-    uint64_t gen = 0;
-    bool stop = false;
+    std::atomic<size_t> next{0}, done{0};
+    std::atomic<size_t> remaining{0};  // workers that have not finished the current generation
+    std::atomic<uint64_t> gen{0};
+    std::atomic<int> sleepers{0};
+    std::atomic<bool> stop{false};
 
+    void run_tasks() {
+        for (size_t idx; (idx = next.fetch_add(1, std::memory_order_relaxed)) < count;) { fn(idx); done.fetch_add(1); }
+    }
     void start(uint32_t n) {
         if (!workers.empty()) return;
         for (uint32_t i = 0; i < n; ++i) {
             workers.emplace_back([this]() {
                 uint64_t my_gen = 0;
                 while (true) {
-                    std::unique_lock<std::mutex> lk(mtx);
-                    cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
-                    if (stop) return;
-                    my_gen = gen;
-                    auto local_fn = fn;
-                    size_t local_cnt = count;
-                    lk.unlock();
-                    while (true) {
-                        size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= local_cnt) break;
-                        local_fn(idx);
+                    auto t0 = std::chrono::steady_clock::now();
+                    for (uint32_t it = 1; gen.load() == my_gen && !stop.load(); ++it) {
+                        _mm_pause();
+                        if ((it & 1023u) == 0 && std::chrono::steady_clock::now() - t0 > kSpin) {
+                            std::unique_lock<std::mutex> lk(mtx);
+                            sleepers.fetch_add(1);
+                            cv_work.wait(lk, [&]() { return stop.load() || gen.load() != my_gen; });
+                            sleepers.fetch_sub(1);
+                        }
                     }
-                    lk.lock();
-                    if (--remaining == 0) cv_done.notify_one();
+                    if (stop.load()) return;
+                    my_gen = gen.load();
+                    run_tasks();
+                    remaining.fetch_sub(1);
                 }
             });
         }
     }
     void launch(size_t n, std::function<void(size_t)> f) {
         if (n == 0) return;
-        std::lock_guard<std::mutex> lk(mtx);
+        while (remaining.load() != 0) _mm_pause();
         fn = std::move(f);
         count = n;
-        next.store(0, std::memory_order_relaxed);
-        remaining = workers.size();
-        gen++;
-        cv_work.notify_all();
+        next.store(0);
+        done.store(0);
+        remaining.store(workers.size());
+        gen.fetch_add(1);  // publishes fn/count to workers
+        if (sleepers.load() > 0) { std::lock_guard<std::mutex> lk(mtx); cv_work.notify_all(); }
     }
     void wait() {
-        std::unique_lock<std::mutex> lk(mtx);
-        cv_done.wait(lk, [&]() { return remaining == 0; });
+        run_tasks();  // the caller works too instead of idling
+        while (done.load() != count) _mm_pause();
     }
     ~ThreadPool() {
-        { std::lock_guard<std::mutex> lk(mtx); stop = true; cv_work.notify_all(); }
+        { std::lock_guard<std::mutex> lk(mtx); stop.store(true); cv_work.notify_all(); }
         for (auto& w : workers) if (w.joinable()) w.join();
     }
 };

@@ -1,0 +1,143 @@
+# Handoff — qwen35vk (2026-12-09)
+
+## Goal
+
+Run `Qwen/Qwen3.5-35B-A3B` (IQ3_XS GGUF, text only) on an AMD RX 6600 (8 GB) with this custom Vulkan engine, and use it as a coding-agent model in `pi`. The user wants speed (target was 100 tok/s decode), a 256K context, and quality close to llama.cpp.
+
+User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Commit only when the user asks. The user writes in Indonesian or English.
+
+## Environment
+
+- Windows host: Ryzen 5 5600X (6C/12T, AVX2), 32 GB RAM, RX 6600 (gfx1032). Driven from WSL2; WSL has no ROCm and no `/dev/kfd`, so the engine is a **Windows** exe (Vulkan), cross-compiled from WSL.
+- Repo: `~/github/rx6600-qwen` (one commit `9795acb`; working tree has uncommitted edits, see the end).
+- Model (16 GB): `C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf`. Keep it on `C:`: the Windows exe would read a WSL path through 9P, which is slow for a 16 GB mmap. The old folder `/mnt/c/Users/mfauz/qwen35-vk-engine` is otherwise superseded; do not edit code there.
+- Toolchain (git-ignored): `tools/vktools/{zig,glslang,include}`.
+
+## Build and run
+
+```bash
+cd ~/github/rx6600-qwen
+scripts/build.sh            # all shaders + build/qwen35vk.exe (~22 s); "exe" = exe only
+```
+
+Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool, not in eval `sh()`):
+
+- `qwen35vk-proxy` — `python3 wsl_proxy.py 8085`: WSL `127.0.0.1:8085` → Windows `127.0.0.1:8086` (uses Windows `curl.exe`).
+- `qwen35vk-server` — started from the repo:
+
+```bash
+./build/qwen35vk.exe --model C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf \
+  --shaders build --serve --host 127.0.0.1 --port 8086 --gpu-graph --fast-q4 --top-k 8 \
+  --ctx 262144 --vram-limit-mb 6048 --threads 8 --no-self-test --moe-cpu-thr 0.15
+```
+
+The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`, 42–44 tok/s decode on 513 tokens after a pause). `--moe-cpu-thr 1.0` gives the fastest decode (~47 tok/s) but wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
+
+`pi` uses provider `qwen35vk` in `~/.pi/agent/models.json` (`http://127.0.0.1:8085/v1`, model `qwen3.5-35b-a3b`, reasoning on, 262144 context). The `pi` default provider is still `commandcode`; select the model with `--provider qwen35vk`.
+
+Restart rules (all learned the hard way):
+
+1. Stop the service, then `/mnt/c/Windows/System32/taskkill.exe /F /IM qwen35vk.exe`, then wait ~4 s. A killed process holds VRAM for a few seconds; a start before that fails with `vkAllocateMemory -2`.
+2. Start servers as `o2ctl` services. Processes detached with `&` die with the parent shell.
+3. Env vars reach the Windows exe only through `WSLENV=NAME1:NAME2 NAME1=... ./build/qwen35vk.exe`.
+4. The Windows command line has a 32K limit; use `--prompt-file` for long CLI prompts.
+5. If `lld-link: Permission denied` appears, the exe is still running; kill it and rebuild.
+
+## Current performance (live server, `--moe-cpu-thr 1.0`)
+
+| Metric | Value |
+|---|---|
+| Decode | ~53 tok/s short ctx; 46 / 41 / 34 / 31 tok/s at 4K / 8K / 17K / 27K |
+| Prefill (fresh prompt) | 767 tok/s @4K, 589 @8.5K, 562 @17K, 536 @27K |
+| `--test-batch-equiv` | `cos=0.99275`, top-1 match, 2048-token batch prefill 865 tok/s |
+| VRAM | ~6030 MiB of 6048 limit; 83/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`) |
+
+Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K.
+
+Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/gguf.hpp`, `src/unicode_cats.hpp`; token IDs match llama.cpp on 5 cases incl. a 14,812-token pi prompt), chat template renders tool JSON like the official `tojson`, server echoes the prefilled `<think>\n` opener, repetition penalty is opt-in (default 1.0 like llama.cpp).
+
+## Hybrid MoE (option B, `--moe-cpu-thr`) — status after the speed pass
+
+**Root cause of the quality regression** (proven): the GPU graph routes only among the 83 experts cached in VRAM. On a 33-token chat prompt, 39% of the true top-8 router weight went to uncached experts on average. This gave the "How can …" / broken-text replies in pi. `--moe-cpu-thr 0.15` fixes it: the CPU computes the uncached experts of the tokens that need them.
+
+**Design** (`src/gpu_graph.hpp`, `shaders/op_router_topk.comp`, `shaders/moe_hostsync.comp`): `op_router_topk` computes the exact top-K per token. If the uncached share is <= thr it routes among the cached experts (as before); otherwise the cached experts keep their true weight, the smallest uncached experts are dropped while the dropped weight stays <= thr, and the rest are marked for the CPU in a 32-float route record per token (layout in the shader). The CPU computes those experts (`run_cpu_experts`) while the GPU runs the cached ones, then the GPU adds the CPU result to `h`.
+
+- Prefill, and decode without host sync: `hyb_mid` ends the submit and reads back `hnorm` + the route records; `hyb_end` submits the GPU MoE, runs the CPU experts at the same time, waits, then records `op_add`. Two fence round trips per CPU layer.
+- Decode with host sync (default when the device has `VK_AMD_device_coherent_memory` + memory-model device scope): one submit per token. `moe_hostsync.comp` mode 0 copies each layer's record + `hnorm` into GPU-uncached host memory (`buf_hs_out`) and releases a sequence flag; the host (`hs_host_loop`) spins on that flag, computes the CPU experts and releases the result in the BAR (`buf_hs_in`); mode 1 spins on the GPU until then, mode 2 adds it to `h`. A GPU wait gives up after `HS_MAX_ITER` polls (0.2–0.5 s, below the 2 s Windows TDR); that token then skips its remaining CPU results and prints `[HYBRID] warning`. `QWENVK_NO_HOSTSYNC=1` forces the fence path.
+- CPU expert weights: with thr < 1, init re-encodes every uncached IQ3_S expert matrix to `BlockQ4S` (`prepare_cpu_experts`, `src/quants.hpp`): a lossless 4-bit form (`q = (v + 15) / 2`, per-32 scale `2*scale+1`) whose int8 dot needs no grid lookups. Cost: ~9.2 GiB RAM (working set 17.4 GiB instead of 15.4 GiB on a 32 GB host) and ~5 s startup. Other uncached expert pages (Q4_K / Q8_0 down and gate parts) are touched once. KV growth re-runs this for experts it evicts from VRAM.
+
+**Speed, measured on `toktest_tmp/bench.sh`** (`bench_prime.txt`, 30-token prompt, `--ctx 262144`, `--threads 8`, 129-token decode, two runs each):
+
+| Metric | thr 1.0 | thr 0.15 first session | thr 0.15, fence handoff (`QWENVK_NO_HOSTSYNC=1`) | thr 0.15, host sync (current) |
+|---|---|---|---|---|
+| Decode, 129 tokens | 47.1 tok/s | 6.0 tok/s (64 tok) | 30.7 tok/s | 40.4 tok/s |
+| Decode, 513 tokens | 46.2 tok/s | — | — | 37.4 tok/s (CPU on 91% of token-layers, CPU experts 7.4 ms/token) |
+| Submits per decode token | 1 | ~70 | ~74 | 1 |
+| Batch prefill 128 / 512 / 2048 tok (`--test-batch-equiv`) | — / — / 865 tok/s | — / — / 46 tok/s | same as host sync (prefill never uses it) | 314–321 / 283–293 / 251–252 tok/s |
+| `--test-batch-equiv` cos / top-1 | 0.99275 / match | — | same | 0.98954 / match |
+
+Decode varies with CPU clock: back-to-back runs give 37–40 tok/s (CPU expert time 735–960 ms per 128 tokens); right after CPU-heavy runs (e.g. `--test-batch-equiv`) it is 37–38. Measure after a 30 s pause.
+
+What gave the gain, in order:
+
+1. CPU expert math in int8: `hnorm` and SwiGLU activations are quantized to `Q8_K`; `vec_dot_q8k` is the ggml AVX2 IQ3_S / Q4_K × Q8_K dot (`src/quants.hpp`). `RowDot` unpacks a row once when several tokens use the same expert (prefill). Checked by `src/cpu_dot_test.cpp` (AVX2 and scalar).
+2. `ThreadPool` (`src/qwen35_engine.hpp`): workers spin 3 ms before they sleep, and the caller works too. Decode launches about 60 short jobs per token; the condition-variable wake-up cost more than the jobs.
+3. Greedy drop of the smallest uncached experts (see Design): ~33% fewer CPU expert-tokens.
+4. The GPU MoE is submitted before the CPU experts start, so both run at the same time.
+5. Route decision on the GPU (`op_router_topk` writes the record): the host no longer recomputes top-K from 257 logits per layer, and host sync can hand the record over without a readback.
+6. In-submit host sync (`moe_hostsync.comp`): 30.7 → 40.4 tok/s. Probes (`toktest_tmp/syncprobe.cpp`, `tlprobe.cpp`) showed a fence round trip costs ~90–100 µs and a timeline-semaphore ping-pong ~85 µs, but a GPU↔host spin on device-uncached memory ~17–27 µs. The GPU must read the host's result in a dispatch after its wait (with a barrier between): a load in the waiting dispatch can hit a stale L0 line.
+7. Pre-faulting the uncached expert pages at init: decode took ~690K first-touch page faults per 128 tokens of the 16 GB mapping, about half the CPU layer time (~33 → ~38 tok/s).
+8. Q4S copies (eager, at init): CPU expert time 914 → 737 ms per 128 tokens, decode 38.4 → 40.3 tok/s. The first try re-encoded lazily on first use and was 10–25% slower (page faults + cold copies); eager re-encode while dropping the GGUF pages fixed that. Prefill unpacks each Q4S row once per expert with AVX2 (`RowDot::set_q4s`): 2048-token batch prefill 236 tok/s with IQ3_S rows → 251 tok/s (a scalar unpack gave 157). With unpacked rows forced, Q4S and IQ3_S logits are bitwise equal; normal runs differ only by float summation order (prefill logits KL 4e-5, same argmax).
+9. Threads sweep (64-token decode, host sync, pre-faulted): 5 → 39.0, 6 → 40.0, 8 → 40.2, 10 → 37.0 tok/s. 8 is best on the 6-core / 12-thread CPU.
+
+`--calibrate-cache` works with `--gpu-graph` (exact routing forced, uses batch prefill, `--prompt-file` replaces the corpus). A map recalibrated on code+prose text gave slower decode (29.5 vs 32.2 tok/s) and worse code KL (0.033 vs 0.031) but better prose KL (0.045 vs 0.050) than the shipped `models/expert_freq.bin`; it was not kept.
+
+**Quality** (`--test-moe-kl`, teacher-forced, 256 tokens, mean KL vs exact / top-1 agreement, shipped `models/expert_freq.bin`; rows marked * measured on the final binary, the others on the first-session build):
+
+| thr | code text | prose text |
+|---|---|---|
+| 1.0 (cache only) * | 0.170 / 84.8% | 0.356 / 71.5% |
+| 0.15 without drop | 0.021 / 94.9% | 0.026 / 94.5% |
+| 0.15 with drop (current code) * | 0.030 / 93.4% | 0.045 / 92.2% |
+| 0.10 with drop * | 0.017 / 96.5% | 0.032 / 92.6% |
+| 0.05 with drop | 0.009 / 97.3% | 0.013 / 94.1% |
+
+The drop trades some quality for speed; `--moe-cpu-thr 0.10` with drop is about as close to exact as 0.15 was without it. Host-sync decode gives the same 129 tokens as the fence path (byte-identical output).
+
+Probe vs llama.cpp (token 353 with p=1.0): thr 0.15 with drop gives 353 p=1.000 on both pi prompts; thr 1.0 gives 628 p=0.93 on the "short" prompt (wrong).
+
+**Tried and rejected:** spin-polling the fence in `wait_batch` (no gain); timeline semaphores for the handoff (~85 µs per ping-pong, no better than fences).
+
+**Expert swapping** (`--moe-swap N`, default 4, decode only; `swap_decide` / `swap_worker` / `swap_apply` in `src/gpu_graph.hpp`): the VRAM cache follows the text. Each route record adds the exact top-K weights to an EMA score per (layer, expert), half-life 64 tokens. After each decode token, up to N layers whose best uncached expert scores more than 1.2x their worst cached one get a swap (at most one pending per layer). During the next token a worker thread copies the incoming expert from the GGUF to host staging and re-encodes the outgoing one to Q4S; the token after that records the staging copy and the `exp_map` update. KV growth cancels pending swaps. Swaps stay across requests; prefill uses the swapped cache but does not swap.
+
+Policy choice: replay of real routing traces (`QWENVK_DUMP_ROUTES=<file>` dumps them; `toktest_tmp/routesim.py`, `sim2.py`–`sim4.py`) gave CPU expert-tokens per decode token of 79–113 for the static cache and 32–53 for 4 swaps with the 2-token lag (pi trace 42). 8 swaps saved a few more but kept the worker busy ~90% of the time.
+
+| 513-token decode, thr 0.15, 30 s pause before each run | swap 0 | swap 4 |
+|---|---|---|
+| `bench_prime.txt` | 41.4 tok/s, CPU on 91% of token-layers, 112 CPU expert-tokens/token | 43.7 / 44.0 tok/s, 63–64%, 55 |
+| `kl_code.txt` as prompt | 40.1 tok/s, 87%, 114 | 42.3 tok/s, 50%, 38 |
+| `kl_prose.txt` as prompt | 42.7 tok/s, 80%, 80 | 42.9 tok/s, 47%, 36 |
+
+129 tokens with swap 4: 44.5 tok/s. Earlier the same day, runs without the pause gave 35–39 tok/s for both settings: the machine state moves decode by about ±10%, so compare settings back to back after a pause. With swaps at 0.15, `--test-moe-kl` gives code KL 0.029 / top-1 93.4% and prose 0.037 / 90.2% (static cache: 0.030 / 0.045). `--test-batch-equiv`: cos 0.9900, same top-1. Its batch prefill numbers (578 / 610 / 464 tok/s for 128 / 512 / 2048 tokens) come after the sequential phase has swapped the cache to the same text, so they overstate a cold prefill. `--test-kv-grow` passes.
+
+Swap overhead is not the limit: with temporary toggles that skipped the staging copy or all worker work, decode stayed at 37–39 tok/s, inside the noise of the base runs (35–39).
+
+**Where the time goes now** (513-token decode at 0.15, `--moe-swap 4`, per token): ~23 ms. The host waits ~16–18 ms for the GPU (`sync`) and computes CPU experts ~2.4–3.9 ms; the swap worker uses ~12 ms of its own thread. Prose shows the limit: swaps cut CPU ms per token from 4.8 to 2.4, but `sync` grew by 1.9 ms, so decode stayed at 42.7–42.9 tok/s. In most layers the GPU's own work (shared expert + cached experts, then the next layer) now ends after the CPU, so the GPU is the main limit; thr 1.0 (no CPU work) gave 47 tok/s. Next ideas, by expected gain: (a) faster GPU decode kernels (the ~21 ms GPU floor reads ~1.8 GB per token, ~38% of the 224 GB/s VRAM bandwidth); (b) cut CPU time per CPU layer (~0.15 ms, bandwidth-bound Q4S reads), which still sets the GPU wait in CPU-heavy layers; (c) for prefill, stream the needed uncached experts to the GPU instead of computing them on the CPU.
+
+## Verification recipes
+
+- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.993`, same top-1.
+- Quality vs llama.cpp: service `llama-ref` = `./baseline/llama-server.exe -m <gguf> --host 127.0.0.1 --port 8086 -ngl 99 --n-cpu-moe 28 -c 20480 -t 10 --jinja` (stop qwen35vk first; same port). Compare `/completion` `n_probs` with our `--prompt-file <f> --n-predict 1 --dump-logits <out.bin>`; probe prompts live in `toktest_tmp/probe_*.txt`, outputs `toktest_tmp/pl_*.bin`.
+- Real pi traffic: `python3 scripts/replay.py <tag> "Hi" "Bisa apa aja" ...` (needs `debug/pi_req.json`).
+- Kernel time: `scripts/prof_run.sh` (`QWENVK_PROF=1`, ~12.8K-token prefill).
+- Debug env switches: `QWENVK_PROF`, `QWENVK_DUMP_PROMPT=<file>` (prompt token IDs), `QWENVK_DUMP_LOGITS=<file>` (prefill logits), `QWENVK_SEQ_PREFILL=1` (prefill through decode kernels, slow reference), `QWENVK_NO_HOSTSYNC=1` (fence-based hybrid MoE decode handoff).
+- Host-sync parity: run the same `--n-predict 129` decode with and without `WSLENV=QWENVK_NO_HOSTSYNC QWENVK_NO_HOSTSYNC=1`; the generated text must be byte-identical.
+- Hybrid MoE quality: `toktest_tmp/bench.sh 0.15 1 --test-moe-kl --prompt-file <text>` (the later `--prompt-file` wins) (KL table above; texts `toktest_tmp/kl_code.txt`, `toktest_tmp/kl_prose.txt`).
+- Hybrid MoE speed: `toktest_tmp/bench.sh <thr> <n_predict> [extra flags]`; read the `[HYBRID decode|prefill|batch|bench]` lines (token-layers sent to the CPU, dropped expert-tokens, syncs, ms per stage).
+- Expert swapping A/B: `sleep 30; toktest_tmp/bench.sh 0.15 513 --moe-swap 4` vs `--moe-swap 0`, alternating; the `[HYBRID decode]` line shows `swaps=` and `swap-worker=` ms.
+- CPU int8 dots (IQ3_S / Q4_K in place, `RowDot` unpacked, Q4S in place and unpacked): build line in the header of `src/cpu_dot_test.cpp`; run it with `-mavx2 -mfma -mf16c` and with `-mno-avx2`.
+- Not done yet: perplexity test of any change.
+
+## Repo state
+
+Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths) and the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.

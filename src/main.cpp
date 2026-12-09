@@ -29,14 +29,15 @@ int main(int argc, char** argv) {
     bool fast_q4 = false;
     uint32_t drop_layers = 0;
     float moe_cpu_thr = 0.15f;
+    uint32_t moe_swap = 4;
     std::string calibrate_path, cache_map_path = "models/expert_freq.bin";
-    bool test_kv_grow = false, test_batch_equiv = false, test_prefix_cache = false;
+    bool test_kv_grow = false, test_batch_equiv = false, test_prefix_cache = false, test_moe_kl = false, prompt_from_file = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
         else if (a == "--shaders" && i + 1 < argc) shader_dir = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
-        else if (a == "--prompt-file" && i + 1 < argc) { std::ifstream pf(argv[++i], std::ios::binary); prompt.assign(std::istreambuf_iterator<char>(pf), {}); }
+        else if (a == "--prompt-file" && i + 1 < argc) { std::ifstream pf(argv[++i], std::ios::binary); prompt.assign(std::istreambuf_iterator<char>(pf), {}); prompt_from_file = true; }
         else if (a == "--n-predict" && i + 1 < argc) n_predict = (uint32_t)std::atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctx_len = (uint32_t)std::atoi(argv[++i]);
         else if (a == "--vram-limit-mb" && i + 1 < argc) vram_limit_mb = (uint64_t)std::atoll(argv[++i]);
@@ -55,9 +56,11 @@ int main(int argc, char** argv) {
         else if (a == "--calibrate-cache" && i + 1 < argc) calibrate_path = argv[++i];
         else if (a == "--cache-map" && i + 1 < argc) cache_map_path = argv[++i];
         else if (a == "--moe-cpu-thr" && i + 1 < argc) moe_cpu_thr = (float)std::atof(argv[++i]);
+        else if (a == "--moe-swap" && i + 1 < argc) moe_swap = (uint32_t)std::atoi(argv[++i]);
         else if (a == "--test-kv-grow") test_kv_grow = true;
         else if (a == "--test-batch-equiv") test_batch_equiv = true;
         else if (a == "--test-prefix-cache") test_prefix_cache = true;
+        else if (a == "--test-moe-kl") test_moe_kl = true;
     }
     if (model_path.empty()) {
         fprintf(stderr, "Usage: qwen35vk --model <path.gguf> [--shaders build] [--prompt \"...\"] [--n-predict 32] [--vram-limit-mb 6200]\n");
@@ -67,7 +70,8 @@ int main(int argc, char** argv) {
     try {
         q35::Qwen35Engine eng;
         q35::GpuGraph graph;
-        graph.moe_cpu_thr = moe_cpu_thr;
+        graph.moe_cpu_thr = calibrate_path.empty() ? moe_cpu_thr : 0.0f;  // calibration needs the exact route
+        graph.moe_swap = moe_swap;
         eng.active_top_k = top_k;
         eng.gpu_only_experts = gpu_only_experts;
         if (use_gpu_graph) {
@@ -145,6 +149,36 @@ int main(int argc, char** argv) {
             bool ok = cmp("Turn 2a vs cold", ref_2a, l2a) & cmp("Turn 2b rollback", ref_2b, l2b);
             return ok ? 0 : 5;
         }
+        if (test_moe_kl && use_gpu_graph) {
+            // Teacher-forced hybrid MoE quality on the prompt (first 256 tokens): per-position
+            // KL(exact || approx) and top-1 agreement; exact = --moe-cpu-thr 0 (all experts computed).
+            auto toks = eng.gguf.encode(prompt);
+            if (toks.size() > 256) toks.resize(256);
+            const size_t n = toks.size(), V = eng.cfg.vocab_size;
+            std::vector<float> ref(n * V), lg;
+            for (float thr : {0.0f, 0.15f, 1.0f, 0.3f, 0.2f, 0.1f, 0.05f}) {
+                graph.moe_cpu_thr = thr;
+                graph.moe_swap = thr == 0.0f ? 0u : moe_swap;
+                graph.reset_state(eng);
+                double kl = 0.0;
+                size_t agree = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    graph.forward_token(eng, toks[i], (uint32_t)i, &lg);
+                    const float m = *std::max_element(lg.begin(), lg.end());
+                    double s = 0.0;
+                    for (float x : lg) s += std::exp((double)x - m);
+                    const float lse = m + (float)std::log(s);
+                    for (float& x : lg) x -= lse;  // log-probs
+                    float* r = ref.data() + i * V;
+                    if (thr == 0.0f) { std::copy(lg.begin(), lg.end(), r); continue; }
+                    for (size_t v = 0; v < V; ++v) kl += std::exp((double)r[v]) * ((double)r[v] - lg[v]);
+                    agree += (std::max_element(r, r + V) - r) == (std::max_element(lg.begin(), lg.end()) - lg.begin());
+                }
+                graph.print_hyb_stats("kl");
+                if (thr != 0.0f) printf("[MOE-KL] thr=%.2f mean KL=%.5f top1 agree=%.1f%% over %zu positions\n", thr, kl / n, 100.0 * agree / n, n);
+            }
+            return 0;
+        }
         if (test_batch_equiv && use_gpu_graph) {
             std::string tp;  // ~1.2 * PREFILL_B tokens: spans a full batch plus a partial one
             for (uint32_t r = 0; r < 10u * q35::GpuGraph::PREFILL_B / 256u; ++r) tp += "Explain how a modern GPU memory hierarchy works, including registers, shared memory, L1 and L2 caches, and GDDR6 VRAM bandwidth. ";
@@ -156,11 +190,13 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < toks.size(); ++i)
                 graph.forward_token(eng, toks[i], (uint32_t)i, (i + 1 == toks.size()) ? &ref_l : nullptr);
             double seq_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+            graph.print_hyb_stats("seq");
 
             graph.reset_state(eng);
             auto tb0 = std::chrono::steady_clock::now();
             graph.forward_batch(eng, toks, 0, &bat_l);
             double bat_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+            graph.print_hyb_stats("batch");
 
             double dot = 0, na = 0, nb = 0, max_err = 0;
             int32_t arg_r = 0, arg_b = 0;
@@ -182,6 +218,7 @@ int main(int argc, char** argv) {
                 graph.forward_batch(eng, bench_toks, 0, &bat_l);
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("[BATCH-BENCH] prefill %4u tokens in %.2fs -> %.2f tok/s\n", ntok, dt, ntok / dt);
+                graph.print_hyb_stats("bench");
             }
             return (cos_sim > 0.9999 && arg_r == arg_b) ? 0 : 4;
         }
@@ -214,13 +251,15 @@ int main(int argc, char** argv) {
                 "<|im_start|>user\nSolve 3x + 7 = 28 and summarize why Mixture-of-Experts models scale efficiently.<|im_end|>\n"
                 "<|im_start|>assistant\nSubtract 7 from both sides to get 3x = 21, so x = 7. "
                 "Mixture-of-Experts activates only top-K experts per token, keeping FLOPs small while scaling total parameter capacity.<|im_end|>\n";
-            auto ctoks = eng.gguf.encode(corpus);
+            auto ctoks = eng.gguf.encode(prompt_from_file ? prompt : std::string(corpus));  // --prompt-file replaces the built-in corpus
             printf("[CALIBRATE] Running exact 256-expert forward pass over %zu diverse tokens...\n", ctoks.size());
             auto tc0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < ctoks.size(); ++i) {
-                eng.forward_token(ctoks[i], (uint32_t)i, nullptr);
-            }
+            eng.forward_prefill(ctoks, 0, nullptr);
             double cs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+            if (eng.exp_freq.size() != (size_t)eng.cfg.n_layers * 256u) {
+                fprintf(stderr, "[ERROR] calibration recorded no expert counts\n");
+                return 1;
+            }
             std::ofstream of(calibrate_path, std::ios::binary);
             of.write((const char*)eng.exp_freq.data(), eng.exp_freq.size() * sizeof(float));
             // Compute exact probability-mass coverage for top-58 and top-80 experts
@@ -271,6 +310,7 @@ int main(int argc, char** argv) {
         double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
         printf("[PREFILL] %zu tokens in %.2fs (%.2f tok/s, TTFT=%.2fs)\n",
                tokens.size(), prefill_s, tokens.size() / std::max(prefill_s, 1e-6), prefill_s);
+        if (use_gpu_graph) graph.print_hyb_stats("prefill");
 
         if (!dump_logits_path.empty() && !logits.empty()) {
             std::ofstream f(dump_logits_path, std::ios::binary);
@@ -314,6 +354,7 @@ int main(int argc, char** argv) {
         printf("\n\n=== METRICS ===\n");
         printf("Generated:        %u tokens in %.2fs (%.2f tok/s)\n",
                generated, decode_s, generated / std::max(decode_s, 1e-6));
+        if (use_gpu_graph) graph.print_hyb_stats("decode");
         printf("NaN/Inf count:    %d\n", bad);
         printf("GPU dispatches:   %llu across %llu submits (total GPU kernel time: %.1f ms)\n",
                (unsigned long long)eng.vk.total_dispatches, (unsigned long long)eng.vk.total_submits, eng.vk.total_gpu_ms);

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <numeric>
 #include <vector>
 #ifdef __F16C__
@@ -319,7 +320,7 @@ struct GpuGraph {
         buf_qkv      = mk_dev((size_t)PREFILL_B * 16384u);
         buf_conv_out = mk_dev((size_t)PREFILL_B * 16384u);
         buf_core_out = mk_dev((size_t)PREFILL_B * 4096u);
-        buf_rlogits  = mk_dev((size_t)PREFILL_B * 257u);
+        buf_rlogits  = mk_dev((size_t)REC_OFF + (size_t)PREFILL_B * 32u);  // + route records
         buf_route    = mk_dev((size_t)PREFILL_B * 32u);
         buf_mid_sh     = mk_dev((size_t)PREFILL_B * I);
         buf_mid_exp    = mk_dev((size_t)PREFILL_B * 8u * I);
@@ -327,7 +328,7 @@ struct GpuGraph {
         buf_routed_out = mk_dev((size_t)PREFILL_B * 8u * H);
         buf_xq         = mk_dev((size_t)XQ_DS_OFF + (size_t)PREFILL_B * 4096u / 16u);
         buf_attn_part  = mk_dev(16u * 32u * 256u + 1024u); // split-K attention partials (S_MAX=32)
-        // Hybrid MoE: readback of hnorm [PREFILL_B*H] + router logits [PREFILL_B*257] (host cached),
+        // Hybrid MoE: readback of hnorm [PREFILL_B*H] + route records [PREFILL_B*32] (host cached),
         // and the CPU expert output that the GPU adds into h (host coherent, read by the shader over PCIe).
         auto mk_host = [&](size_t floats, VkBufferUsageFlags usage) {
             try { return vk.create_buffer(floats * sizeof(float), usage,
@@ -335,8 +336,27 @@ struct GpuGraph {
             catch (...) { return vk.create_buffer(floats * sizeof(float), usage,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false); }
         };
-        buf_moe_rb  = mk_host((size_t)PREFILL_B * (H + 257u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        buf_moe_rb  = mk_host((size_t)PREFILL_B * (H + 32u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         buf_cpu_add = mk_host((size_t)PREFILL_B * H, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        // Decode handoff (moe_hostsync.comp), GPU-uncached: HostOut in host RAM (the host polls it),
+        // HostIn in the BAR if possible (the GPU polls it).
+        // debug: QWENVK_NO_HOSTSYNC=1 forces the fence-based decode handoff (A/B and fallback test)
+        if (vk.has_host_sync && vk.op_pipes.count("moe_hostsync") && !getenv("QWENVK_NO_HOSTSYNC")) {
+            const VkMemoryPropertyFlags uc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+            auto mk_uc = [&](size_t floats, VkMemoryPropertyFlags pref) {
+                try { return vk.create_buffer(floats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uc | pref, false); }
+                catch (...) { return vk.create_buffer(floats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uc, false); }
+            };
+            try {
+                buf_hs_out = mk_uc(HS_HDR + (size_t)L * (32u + H), VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                buf_hs_in  = mk_uc(HS_HDR + (size_t)H, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                host_sync = true;
+            } catch (const std::exception& e) {
+                vk.destroy_buffer(buf_hs_out);
+                printf("[GPU-GRAPH] in-submit hybrid MoE handoff off: %s\n", e.what());
+            }
+        }
         std::vector<float> freq_map;
         if (!cache_map_path.empty()) {
             std::ifstream cf(cache_map_path, std::ios::binary);
@@ -392,6 +412,14 @@ struct GpuGraph {
             }
         }
         buf_exp_map = vk.upload_device_buffer(exp_map_host.data(), exp_map_host.size() * sizeof(int32_t));
+        if (moe_cpu_thr < 1.0f) {
+            std::vector<std::pair<uint32_t, uint32_t>> uncached;
+            for (uint32_t l = 0; l < L; ++l)
+                for (uint32_t e = 0; e < 256u; ++e)
+                    if (exp_map_host[l * 256u + e] < 0) uncached.push_back({l, e});
+            prepare_cpu_experts(eng, uncached);
+            if (moe_swap > 0) swap_init(eng);
+        }
         // Pre-allocate ALL descriptor sets ONCE
         ds_rmsnorm   = vk.alloc_ds3(buf_norms, 0, buf_h, 0, buf_hnorm, 0);
         ds_conv1d    = vk.alloc_ds4(buf_conv_w, 0, buf_conv_st, 0, buf_qkv, 0, buf_conv_out, 0);
@@ -409,6 +437,10 @@ struct GpuGraph {
         ds_scale_sh      = vk.alloc_ds3(buf_rlogits, 0, buf_mid_sh, 0, buf_mid_sh, 0);
         ds_reduce_routed = vk.alloc_ds3(buf_route, 0, buf_routed_out, 0, buf_h, 0);
         ds_cpu_add       = vk.alloc_ds3(buf_cpu_add, 0, buf_h, 0, buf_h, 0);
+        if (host_sync) {
+            ds_hs_pub = vk.alloc_ds4(buf_rlogits, 0, buf_hnorm, 0, buf_hs_out, 0, buf_hs_in, 0);
+            ds_hs_add = vk.alloc_ds4(buf_rlogits, 0, buf_h, 0, buf_hs_out, 0, buf_hs_in, 0);
+        }
         ds_lm_head       = vk.alloc_ds3(eng.output_weight.buf, 0, buf_hnorm, 0, vk.buf_y, 0);
         const size_t z_byte_off  = 8192u * sizeof(float);
         const size_t ab_byte_off = 12288u * sizeof(float);
@@ -507,9 +539,11 @@ struct GpuGraph {
         VkDeviceSize slot_stride = lg[0].slot_stride;
         VkDeviceSize headroom = (vk.vram_limit_bytes > vk.vram_allocated) ? (vk.vram_limit_bytes - vk.vram_allocated) : 0;
         if (new_kv_bytes > headroom && cur_slots > 8 && slot_stride > 0) {
+            swap_cancel();
             VkDeviceSize deficit = new_kv_bytes - headroom;
             uint32_t drop_slots = (uint32_t)((deficit + (VkDeviceSize)L * slot_stride - 1) / ((VkDeviceSize)L * slot_stride));
             uint32_t new_slots = (cur_slots > drop_slots + 8) ? (cur_slots - drop_slots) : 8u;
+            std::vector<std::pair<uint32_t, uint32_t>> evicted;
             for (uint32_t l = 0; l < L; ++l) {
                 auto& lw = eng.layers[l];
                 auto& g  = lg[l];
@@ -527,7 +561,7 @@ struct GpuGraph {
                 }
                 for (uint32_t s = new_slots; s < lw.cache_slots; ++s) {
                     int32_t e = layer_slot_exps[l][s];
-                    if (e >= 0) exp_map_host[l * 256u + (uint32_t)e] = -1;
+                    if (e >= 0) { exp_map_host[l * 256u + (uint32_t)e] = -1; evicted.push_back({l, (uint32_t)e}); }
                     lw.exp_to_slot.erase(e);
                 }
                 lw.cache_slots = new_slots;
@@ -539,6 +573,8 @@ struct GpuGraph {
                 vk.update_ds_binding(g.ds_routed_down_b, 0, lw.exp_cache_buf, 0);
             }
             vk.upload_to_offset(buf_exp_map, 0, exp_map_host.data(), exp_map_host.size() * sizeof(int32_t));
+            if (!plan_map.empty()) plan_map = exp_map_host;
+            if (moe_cpu_thr < 1.0f) prepare_cpu_experts(eng, evicted);
         }
 
         // 3. Allocate expanded buf_kv_cache and restore saved K/V tokens
@@ -567,150 +603,446 @@ struct GpuGraph {
     }
 
     // ---- Hybrid MoE ----
-    // The GPU routes only among the experts cached in VRAM. For a token whose true top-K router
-    // weight on uncached experts exceeds moe_cpu_thr, the route is replaced by the exact one
-    // (cached experts keep their true weight, uncached get weight 0) and the CPU computes the
-    // uncached experts while the GPU runs the cached ones; the GPU then adds the CPU result to h.
-    // moe_cpu_thr >= 1 restores pure cache-only routing (one submit per token).
+    // op_router_topk routes among the experts cached in VRAM. When the exact top-K router weight on
+    // uncached experts exceeds moe_cpu_thr, it keeps the cached experts at their true weight and
+    // marks the uncached ones for the CPU in a route record (layout in the shader). The CPU computes
+    // them while the GPU runs the cached ones; the GPU then adds the CPU result to h.
+    // Prefill, and decode without host_sync: hyb_mid ends the submit and reads the records back,
+    // hyb_end runs the CPU experts and records the add (2 fence round trips per CPU layer).
+    // Decode with host_sync: one submit per token. moe_hostsync.comp publishes each layer's record to
+    // host memory and waits inside the command buffer for the CPU result (host side: hs_host_loop).
+    // moe_cpu_thr >= 1 restores pure cache-only routing.
+    static constexpr uint32_t REC_OFF = PREFILL_B * 257u;  // route records in buf_rlogits (32 floats/token)
+    static constexpr uint32_t HS_HDR = 64u;                // flag words before HostOut / HostIn data
+    static constexpr uint32_t HS_MAX_ITER = 500000u;       // GPU polls per CPU wait: 0.2-0.5 s, below the 2 s TDR
+    struct HsPC { uint32_t mode, seq, rec_off, slot_off, N, max_iter; };
     float moe_cpu_thr = 0.15f;
     VkBuf buf_moe_rb, buf_cpu_add;
     VkDescriptorSet ds_cpu_add = VK_NULL_HANDLE;
+    bool host_sync = false, hs_active = false;  // handoff available / used by the token being recorded
+    VkBuf buf_hs_out, buf_hs_in;
+    VkDescriptorSet ds_hs_pub = VK_NULL_HANDLE, ds_hs_add = VK_NULL_HANDLE;
     struct CpuExpJob { int32_t e; std::vector<std::pair<uint32_t, float>> toks; };  // (token, weight)
     std::vector<CpuExpJob> cpu_jobs;
     std::vector<float> cpu_acts, cpu_out;
+    std::vector<uint32_t> cpu_toks;          // tokens of this layer that have CPU experts
+    std::vector<BlockQ8K> cpu_xq, cpu_aq;    // Q8_K hnorm rows / SwiGLU activations
+    // Q4S copies of the IQ3_S matrices the CPU computes: [(l * 256 + e) * 3 + t], t = 0 gate,
+    // 1 up, 2 down; null = the CPU reads the GGUF row (other types, or experts cached in VRAM).
+    std::vector<std::unique_ptr<BlockQ4S[]>> cpu_q4s;
     bool cpu_pending = false;
-    uint64_t moe_tok_layers = 0, moe_cpu_tok_layers = 0, moe_cpu_exp_toks = 0;
+    uint64_t moe_tok_layers = 0, moe_cpu_tok_layers = 0, moe_cpu_exp_toks = 0, moe_drop_exp_toks = 0, hyb_syncs = 0;
+    double hyb_ms_sync = 0.0, hyb_ms_route = 0.0, hyb_ms_cpu = 0.0, hyb_ms_tail = 0.0;
+    using hclk = std::chrono::steady_clock;
+    static double ms_since(hclk::time_point t) { return std::chrono::duration<double, std::milli>(hclk::now() - t).count(); }
 
-    // Call right after the router top-K barrier. Ends the current submit, reads back router
-    // logits, and records exact routes for the tokens that need CPU experts.
-    void hyb_mid(Qwen35Engine& eng, uint32_t l, uint32_t B, uint32_t K_use) {
+    static void drop_pages(const void* p, size_t bytes) {
+#ifdef _WIN32
+        VirtualUnlock((LPVOID)p, bytes);  // on unlocked pages: drops them from the working set
+#else
+        (void)p; (void)bytes;
+#endif
+    }
+    // Readies one expert matrix for CPU compute: IQ3_S is re-encoded to Q4S into q (int8 dots without
+    // grid lookups, 1.27x the bytes) and its GGUF pages leave the working set; other types are touched
+    // once, so decode takes no first-touch page faults of the model mapping.
+    static void cpu_ready(const TensorInfo& m, const uint8_t* src, size_t bytes, std::unique_ptr<BlockQ4S[]>& q) {
+        if (m.type == GgmlType::IQ3_S) {
+            if (!q) {
+                const size_t nb = bytes / sizeof(BlockIQ3_S);
+                q.reset(new BlockQ4S[nb]);
+                transcode_iq3s_q4s((const BlockIQ3_S*)src, q.get(), nb);
+            }
+            drop_pages(src, bytes);
+            return;
+        }
+        const volatile uint8_t* p = src;
+        uint8_t sink = 0;
+        for (size_t o = 0; o < bytes; o += 4096) sink ^= p[o];
+        (void)sink;
+    }
+    // Readies (layer, expert) pairs for CPU compute (cpu_ready on their 3 matrices).
+    void prepare_cpu_experts(Qwen35Engine& eng, const std::vector<std::pair<uint32_t, uint32_t>>& le) {
+        auto t0 = hclk::now();
+        if (cpu_q4s.empty()) cpu_q4s.resize((size_t)eng.cfg.n_layers * 256u * 3u);
+        auto mat = [&](size_t id, size_t& bytes) -> const TensorInfo& {
+            const auto& lw = eng.layers[le[id / 3].first];
+            const int t = (int)(id % 3);
+            bytes = t == 0 ? lw.gate_exp_bytes : t == 1 ? lw.up_exp_bytes : lw.down_exp_bytes;
+            return t == 0 ? lw.gate_exps_cpu : t == 1 ? lw.up_exps_cpu : lw.down_exps_cpu;
+        };
+        eng.pool.launch(le.size() * 3u, [&](size_t id) {
+            size_t bytes;
+            const TensorInfo& m = mat(id, bytes);
+            cpu_ready(m, m.data + (size_t)le[id / 3].second * bytes, bytes,
+                      cpu_q4s[((size_t)le[id / 3].first * 256u + le[id / 3].second) * 3u + id % 3]);
+        });
+        eng.pool.wait();
+        size_t n_q4s = 0, q4s_bytes = 0, other_bytes = 0;
+        for (size_t id = 0; id < le.size() * 3u; ++id) {
+            size_t bytes;
+            if (mat(id, bytes).type == GgmlType::IQ3_S) { ++n_q4s; q4s_bytes += bytes / sizeof(BlockIQ3_S) * sizeof(BlockQ4S); }
+            else other_bytes += bytes;
+        }
+        printf("[GPU-GRAPH] CPU experts ready: %zu IQ3_S matrices -> Q4S (%.1f GiB RAM), %.1f GiB other pre-faulted, %.1f s\n",
+               n_q4s, (double)q4s_bytes / 1073741824.0, (double)other_bytes / 1073741824.0, ms_since(t0) / 1000.0);
+    }
+
+    uint32_t moe_swap = 4;
+    std::vector<float> exp_score;
+    std::vector<int32_t> plan_map;
+    std::vector<uint8_t> swap_busy;
+    struct Swap { uint32_t l, s; int32_t e_out, e_in; std::unique_ptr<BlockQ4S[]> q4s[3]; };
+    struct SwapJob { std::atomic<int> state{0}; std::vector<Swap> sw; size_t stg_off = 0; double ms = 0.0; };
+    SwapJob swap_jobs[2];
+    uint32_t swap_dec = 0, swap_wrk = 0, swap_app = 0;
+    VkBuf buf_swap_stg;
+    size_t swap_stride = 0;
+    std::thread swap_thr;
+    std::mutex swap_mtx;
+    std::condition_variable swap_cv;
+    bool swap_stop = false;
+    uint64_t moe_swaps = 0;
+    double swap_ms_worker = 0.0;
+
+    ~GpuGraph() {
+        if (!swap_thr.joinable()) return;
+        { std::lock_guard<std::mutex> lk(swap_mtx); swap_stop = true; }
+        swap_cv.notify_all();
+        swap_thr.join();
+    }
+
+    void swap_init(Qwen35Engine& eng) {
+        exp_score.assign(exp_map_host.size(), 0.0f);
+        for (size_t i = 0; i < exp_score.size(); ++i) if (exp_map_host[i] >= 0) exp_score[i] = 1e-3f;
+        plan_map = exp_map_host;
+        swap_busy.assign(eng.cfg.n_layers, 0);
+        for (const auto& g : lg) swap_stride = std::max<size_t>(swap_stride, g.slot_stride);
+        buf_swap_stg = eng.vk.create_buffer(2u * moe_swap * swap_stride, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
+        for (uint32_t i = 0; i < 2u; ++i) swap_jobs[i].stg_off = (size_t)i * moe_swap * swap_stride;
+        swap_thr = std::thread([this, &eng]() { swap_worker(eng); });
+        printf("[GPU-GRAPH] Expert swapping: up to %u per decode token (%.1f MiB host staging)\n",
+               moe_swap, 2.0 * moe_swap * swap_stride / 1048576.0);
+    }
+
+    void swap_worker(Qwen35Engine& eng) {
+        for (;;) {
+            SwapJob& j = swap_jobs[swap_wrk];
+            {
+                std::unique_lock<std::mutex> lk(swap_mtx);
+                swap_cv.wait(lk, [&]() { return swap_stop || j.state.load() == 1; });
+                if (swap_stop) return;
+            }
+            const auto t0 = hclk::now();
+            for (size_t k = 0; k < j.sw.size(); ++k) {
+                Swap& sw = j.sw[k];
+                const auto& lw = eng.layers[sw.l];
+                const TensorInfo* mt[3] = {&lw.gate_exps_cpu, &lw.up_exps_cpu, &lw.down_exps_cpu};
+                const size_t mb[3] = {lw.gate_exp_bytes, lw.up_exp_bytes, lw.down_exp_bytes};
+                const size_t rel[3] = {0, lg[sw.l].up_rel_off, lg[sw.l].down_rel_off};
+                uint8_t* dst = (uint8_t*)buf_swap_stg.mapped + j.stg_off + k * swap_stride;
+                for (int t = 0; t < 3; ++t) {
+                    const uint8_t* in = mt[t]->data + (size_t)sw.e_in * mb[t];
+                    std::memcpy(dst + rel[t], in, mb[t]);
+                    if (mt[t]->type == GgmlType::IQ3_S) drop_pages(in, mb[t]);
+                    cpu_ready(*mt[t], mt[t]->data + (size_t)sw.e_out * mb[t], mb[t], sw.q4s[t]);
+                }
+            }
+            j.ms = ms_since(t0);
+            j.state.store(2, std::memory_order_release);
+            swap_wrk ^= 1u;
+        }
+    }
+
+    void swap_apply(Qwen35Engine& eng) {
+        auto& vk = eng.vk;
+        bool any = false;
+        while (swap_jobs[swap_app].state.load(std::memory_order_acquire) == 2) {
+            SwapJob& j = swap_jobs[swap_app];
+            for (size_t k = 0; k < j.sw.size(); ++k) {
+                Swap& sw = j.sw[k];
+                auto& lw = eng.layers[sw.l];
+                const size_t m_out = (size_t)sw.l * 256u + (uint32_t)sw.e_out, m_in = (size_t)sw.l * 256u + (uint32_t)sw.e_in;
+                const VkBufferCopy cp{j.stg_off + k * swap_stride, lw.slots[sw.s].gate_off, lg[sw.l].down_rel_off + lw.down_exp_bytes};
+                vk.vkCmdCopyBuffer(vk.cmd, buf_swap_stg.buffer, lw.exp_cache_buf.buffer, 1, &cp);
+                const int32_t none = -1, slot = (int32_t)sw.s;
+                vk.vkCmdUpdateBuffer(vk.cmd, buf_exp_map.buffer, m_out * sizeof(int32_t), sizeof(int32_t), &none);
+                vk.vkCmdUpdateBuffer(vk.cmd, buf_exp_map.buffer, m_in * sizeof(int32_t), sizeof(int32_t), &slot);
+                exp_map_host[m_out] = -1;
+                exp_map_host[m_in] = slot;
+                layer_slot_exps[sw.l][sw.s] = sw.e_in;
+                lw.slots[sw.s].expert_id = sw.e_in;
+                lw.exp_to_slot.erase(sw.e_out);
+                lw.exp_to_slot[sw.e_in] = sw.s;
+                for (int t = 0; t < 3; ++t) {
+                    cpu_q4s[m_out * 3u + t] = std::move(sw.q4s[t]);
+                    cpu_q4s[m_in * 3u + t].reset();
+                }
+                swap_busy[sw.l] = 0;
+            }
+            moe_swaps += j.sw.size();
+            swap_ms_worker += j.ms;
+            j.state.store(3);
+            swap_app ^= 1u;
+            any = true;
+        }
+        if (any) vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+
+    void swap_decide(Qwen35Engine& eng) {
+        if (!swap_thr.joinable()) return;
+        for (auto& j : swap_jobs) if (j.state.load() == 3) { j.sw.clear(); j.state.store(0); }
+        SwapJob& j = swap_jobs[swap_dec];
+        if (moe_swap == 0 || moe_cpu_thr >= 1.0f || j.state.load() != 0) return;
+        struct Cand { float gain; uint32_t l; int32_t e_out, e_in; };
+        std::vector<Cand> c;
+        for (uint32_t l = 0; l < eng.cfg.n_layers; ++l) {
+            if (swap_busy[l] || lg[l].skip_layer || eng.layers[l].cache_slots == 0) continue;
+            const float* sc = exp_score.data() + (size_t)l * 256u;
+            const int32_t* pm = plan_map.data() + (size_t)l * 256u;
+            int32_t bi = -1, wi = -1;
+            for (int32_t e = 0; e < 256; ++e) {
+                if (pm[e] < 0) { if (bi < 0 || sc[e] > sc[bi]) bi = e; }
+                else if (wi < 0 || sc[e] < sc[wi]) wi = e;
+            }
+            if (bi >= 0 && wi >= 0 && sc[bi] > 1.2f * sc[wi]) c.push_back({sc[bi] - 1.2f * sc[wi], l, wi, bi});
+        }
+        const size_t n = std::min<size_t>(c.size(), moe_swap);
+        if (n == 0) return;
+        std::partial_sort(c.begin(), c.begin() + n, c.end(), [](const Cand& a, const Cand& b) { return a.gain > b.gain; });
+        for (size_t k = 0; k < n; ++k) {
+            int32_t* pm = plan_map.data() + (size_t)c[k].l * 256u;
+            const uint32_t s = (uint32_t)pm[c[k].e_out];
+            pm[c[k].e_in] = (int32_t)s;
+            pm[c[k].e_out] = -1;
+            swap_busy[c[k].l] = 1;
+            j.sw.push_back(Swap{c[k].l, s, c[k].e_out, c[k].e_in, {}});
+        }
+        { std::lock_guard<std::mutex> lk(swap_mtx); j.state.store(1); }
+        swap_cv.notify_one();
+        swap_dec ^= 1u;
+    }
+
+    void swap_cancel() {
+        if (!swap_thr.joinable()) return;
+        for (auto& j : swap_jobs) {
+            while (j.state.load(std::memory_order_acquire) == 1) std::this_thread::yield();
+            if (j.state.load() == 2) { j.sw.clear(); j.state.store(0); }
+        }
+        swap_app = swap_dec;
+        std::fill(swap_busy.begin(), swap_busy.end(), 0);
+    }
+
+    void print_hyb_stats(const char* tag) {
+        printf("[HYBRID %s] thr=%.2f token-layers=%llu cpu=%llu (%.1f%%) cpu expert-tokens=%llu dropped=%llu syncs=%llu swaps=%llu | ms: sync=%.1f route=%.1f cpu=%.1f tail=%.1f swap-worker=%.1f\n",
+               tag, moe_cpu_thr, (unsigned long long)moe_tok_layers, (unsigned long long)moe_cpu_tok_layers,
+               100.0 * (double)moe_cpu_tok_layers / (double)std::max<uint64_t>(1, moe_tok_layers),
+               (unsigned long long)moe_cpu_exp_toks, (unsigned long long)moe_drop_exp_toks, (unsigned long long)hyb_syncs,
+               (unsigned long long)moe_swaps, hyb_ms_sync, hyb_ms_route, hyb_ms_cpu, hyb_ms_tail, swap_ms_worker);
+        moe_tok_layers = moe_cpu_tok_layers = moe_cpu_exp_toks = moe_drop_exp_toks = hyb_syncs = moe_swaps = 0;
+        hyb_ms_sync = hyb_ms_route = hyb_ms_cpu = hyb_ms_tail = swap_ms_worker = 0.0;
+    }
+
+    // Builds cpu_jobs / cpu_toks of layer l from B route records and counts stats. With
+    // eng.track_exp_freq (--calibrate-cache) it also accumulates the exact router mass per expert.
+    void collect_jobs(Qwen35Engine& eng, uint32_t l, const float* recs, uint32_t B) {
+        cpu_jobs.clear();
+        cpu_toks.clear();
+        int32_t job_of[256];
+        std::fill(job_of, job_of + 256, -1);
+        // debug: QWENVK_DUMP_ROUTES=<file> appends per call {layer, B} + B x (8 exact top-K ids, 8 weights) as raw u32/f32
+        static FILE* route_dump = getenv("QWENVK_DUMP_ROUTES") ? fopen(getenv("QWENVK_DUMP_ROUTES"), "wb") : nullptr;
+        if (route_dump) { const uint32_t hd[2] = {l, B}; fwrite(hd, sizeof(uint32_t), 2u, route_dump); }
+        for (uint32_t bt = 0; bt < B; ++bt) {
+            const float* r = recs + (size_t)bt * 32u;
+            ++moe_tok_layers;
+            for (uint32_t k = 0; k < 8u; ++k)
+                if (r[16 + k] != 3.0f && !(r[k] >= 0.0f && r[k] < 256.0f)) throw std::runtime_error("bad hybrid MoE route record");
+            if (!exp_score.empty()) {
+                float* sc = exp_score.data() + (size_t)l * 256u;
+                for (uint32_t e = 0; e < 256u; ++e) sc[e] *= 0.989228f;
+                for (uint32_t k = 0; k < 8u; ++k) if (r[16 + k] != 3.0f) sc[(uint32_t)r[k]] += r[8 + k];
+            }
+            if (eng.track_exp_freq) {
+                auto& f = eng.exp_freq;
+                if (f.size() != (size_t)eng.cfg.n_layers * 256u) f.assign((size_t)eng.cfg.n_layers * 256u, 0.0f);
+                for (uint32_t k = 0; k < 8u; ++k) if (r[16 + k] != 3.0f) f[(size_t)l * 256u + (uint32_t)r[k]] += r[8 + k];
+            }
+            if (route_dump) fwrite(r, sizeof(float), 16u, route_dump);
+            if (r[24] == 0.0f) continue;
+            ++moe_cpu_tok_layers;
+            cpu_toks.push_back(bt);
+            for (uint32_t k = 0; k < 8u; ++k) {
+                if (r[16 + k] == 2.0f) ++moe_drop_exp_toks;
+                if (r[16 + k] != 1.0f) continue;
+                const int32_t e = (int32_t)r[k];
+                if (job_of[e] < 0) { job_of[e] = (int32_t)cpu_jobs.size(); cpu_jobs.push_back({e, {}}); }
+                cpu_jobs[job_of[e]].toks.push_back({bt, r[8 + k]});
+            }
+        }
+        if (route_dump && l + 1u == eng.cfg.n_layers) fflush(route_dump);
+    }
+
+    // Call right after the router top-K barrier. host_sync decode: records the publish of the route
+    // record. Otherwise: ends the current submit and reads back hnorm and the B route records.
+    void hyb_mid(Qwen35Engine& eng, uint32_t l, uint32_t B) {
         cpu_pending = false;
-        if (moe_cpu_thr >= 1.0f) return;
         auto& vk = eng.vk;
         const uint32_t H = eng.cfg.hidden_size;
+        if (hs_active) {
+            HsPC pc{0u, l + 1u, REC_OFF, l * (32u + H), H, HS_MAX_ITER};
+            vk.cmd_dispatch(vk.op_pipes.at("moe_hostsync"), vk.pipe_layout_fused, ds_hs_pub, &pc, sizeof(pc), 1);
+            return;
+        }
+        if (moe_cpu_thr >= 1.0f && !eng.track_exp_freq) return;
         vk.cmd_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferCopy c0{0, 0, (VkDeviceSize)B * H * sizeof(float)};
-        VkBufferCopy c1{0, (VkDeviceSize)PREFILL_B * H * sizeof(float), (VkDeviceSize)B * 257u * sizeof(float)};
+        VkBufferCopy c1{(VkDeviceSize)REC_OFF * sizeof(float), (VkDeviceSize)PREFILL_B * H * sizeof(float), (VkDeviceSize)B * 32u * sizeof(float)};
         vk.vkCmdCopyBuffer(vk.cmd, buf_hnorm.buffer, buf_moe_rb.buffer, 1, &c0);
         vk.vkCmdCopyBuffer(vk.cmd, buf_rlogits.buffer, buf_moe_rb.buffer, 1, &c1);
         vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        auto t0 = hclk::now();
         vk.submit_batch();
         vk.wait_batch();
         vk.begin_batch();
-
-        const float* rl = (const float*)buf_moe_rb.mapped + (size_t)PREFILL_B * H;
-        const int32_t* emap = exp_map_host.data() + (size_t)l * 256u;
-        cpu_jobs.clear();
-        int32_t job_of[256];
-        std::fill(job_of, job_of + 256, -1);
-        for (uint32_t bt = 0; bt < B; ++bt) {
-            const float* lg = rl + (size_t)bt * 257u;
-            std::pair<float, int32_t> top[8];
-            for (uint32_t k = 0; k < K_use; ++k) top[k] = {-INFINITY, -1};
-            for (int32_t e = 0; e < 256; ++e) {
-                if (lg[e] <= top[K_use - 1].first) continue;
-                top[K_use - 1] = {lg[e], e};
-                for (int k = (int)K_use - 1; k > 0 && top[k].first > top[k - 1].first; --k) std::swap(top[k], top[k - 1]);
-            }
-            // softmax then top-K renormalization: the full softmax denominator cancels
-            float w[8], sum = 0.0f, miss = 0.0f;
-            for (uint32_t k = 0; k < K_use; ++k) { w[k] = std::exp(top[k].first - top[0].first); sum += w[k]; }
-            for (uint32_t k = 0; k < K_use; ++k) { w[k] /= sum; if (emap[top[k].second] < 0) miss += w[k]; }
-            ++moe_tok_layers;
-            if (miss <= moe_cpu_thr) continue;
-            ++moe_cpu_tok_layers;
-            float row[16] = {};
-            for (uint32_t k = 0; k < 8u; ++k) {
-                int32_t e = (k < K_use) ? top[k].second : -1;
-                bool gpu = e >= 0 && emap[e] >= 0;
-                uint32_t slot = gpu ? (uint32_t)emap[e] : 0u;
-                std::memcpy(&row[k], &slot, 4);
-                row[8 + k] = gpu ? w[k] : 0.0f;
-                if (e >= 0 && !gpu) {
-                    if (job_of[e] < 0) { job_of[e] = (int32_t)cpu_jobs.size(); cpu_jobs.push_back({e, {}}); }
-                    cpu_jobs[job_of[e]].toks.push_back({bt, w[k]});
-                }
-            }
-            vk.cmd_copy_staged(buf_route, (size_t)bt * 32u * sizeof(float), row, sizeof(row));
-        }
-        if (cpu_jobs.empty()) return;
-        vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-        cpu_pending = true;
+        hyb_ms_sync += ms_since(t0); ++hyb_syncs;
+        t0 = hclk::now();
+        collect_jobs(eng, l, (const float*)buf_moe_rb.mapped + (size_t)PREFILL_B * H, B);
+        hyb_ms_route += ms_since(t0);
+        cpu_pending = !cpu_jobs.empty();
     }
 
     // Call after the routed-expert output is in h. Runs the CPU experts while the GPU MoE
-    // executes, then records h += cpu_out.
+    // executes (run_cpu_experts submits it), then records h += cpu_out.
     void hyb_end(Qwen35Engine& eng, uint32_t l, uint32_t B) {
-        if (!cpu_pending) return;
-        cpu_pending = false;
         auto& vk = eng.vk;
         const uint32_t H = eng.cfg.hidden_size;
-        vk.submit_batch();
-        run_cpu_experts(eng, eng.layers[l], B);
+        if (hs_active) {
+            VkPipeline p = vk.op_pipes.at("moe_hostsync");
+            HsPC pc{1u, l + 1u, REC_OFF, 0u, H, HS_MAX_ITER};
+            vk.cmd_dispatch(p, vk.pipe_layout_fused, ds_hs_add, &pc, sizeof(pc), 1);
+            vk.cmd_barrier();
+            pc.mode = 2u;
+            vk.cmd_dispatch(p, vk.pipe_layout_fused, ds_hs_add, &pc, sizeof(pc), (H + 255u) / 256u);
+            vk.cmd_barrier();
+            return;
+        }
+        if (!cpu_pending) return;
+        cpu_pending = false;
+        auto t0 = hclk::now();
+        run_cpu_experts(eng, l, B, (const float*)buf_moe_rb.mapped, (float*)buf_cpu_add.mapped, true);
+        hyb_ms_cpu += ms_since(t0);
+        t0 = hclk::now();
         vk.wait_batch();
         vk.begin_batch();
+        hyb_ms_tail += ms_since(t0); ++hyb_syncs;
         struct { uint32_t N, mode; } apc{H, 0u};
         vk.cmd_dispatch(vk.op_pipes.at("op_add"), vk.pipe_layout, ds_cpu_add, &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
         vk.cmd_barrier();
     }
 
-    void run_cpu_experts(Qwen35Engine& eng, const LayerWeights& lw, uint32_t B) {
+    // CPU experts of cpu_jobs: X holds hnorm rows (token bt at X + bt * H), the B x H result goes to
+    // dst. With submit, the open command buffer is submitted once the workers have started.
+    void run_cpu_experts(Qwen35Engine& eng, uint32_t l, uint32_t B, const float* X, float* dst, bool submit) {
+        const LayerWeights& lw = eng.layers[l];
         const uint32_t H = eng.cfg.hidden_size, I = eng.cfg.moe_inter;
-        const float* X = (const float*)buf_moe_rb.mapped;
+        const size_t nbH = H / 256, nbI = I / 256;
         const size_t nj = cpu_jobs.size();
         std::vector<size_t> aoff(nj + 1, 0);
         for (size_t j = 0; j < nj; ++j) aoff[j + 1] = aoff[j] + cpu_jobs[j].toks.size();
         moe_cpu_exp_toks += aoff[nj];
+        cpu_xq.resize((size_t)B * nbH);
+        for (uint32_t bt : cpu_toks) quantize_row_q8k(X + (size_t)bt * H, cpu_xq.data() + (size_t)bt * nbH, H);
         cpu_acts.resize(aoff[nj] * I);
         cpu_out.assign((size_t)B * H, 0.0f);
-        const size_t grb = lw.gate_exps_cpu.row_bytes(), urb = lw.up_exps_cpu.row_bytes(), drb = lw.down_exps_cpu.row_bytes();
-        constexpr uint32_t RA = 16, RD = 32;  // rows dequantized once per task, reused for every token of the expert
+        const TensorInfo* mt[3] = {&lw.gate_exps_cpu, &lw.up_exps_cpu, &lw.down_exps_cpu};
+        const size_t mbytes[3] = {lw.gate_exp_bytes, lw.up_exp_bytes, lw.down_exp_bytes};
+        const size_t mn[3] = {H, H, I};
+        // Row r of matrix t of expert e: its Q4S copy if there is one, else the GGUF row.
+        auto set_row = [&](RowDot& rd, int t, int32_t e, uint32_t r, bool reuse) {
+            const BlockQ4S* q = cpu_q4s.empty() ? nullptr : cpu_q4s[((size_t)l * 256u + (uint32_t)e) * 3u + t].get();
+            if (q) rd.set_q4s(q + (size_t)r * (mn[t] / 256), mn[t], reuse);
+            else   rd.set(mt[t]->type, mt[t]->data + (size_t)e * mbytes[t] + (size_t)r * mt[t]->row_bytes(), mn[t], reuse);
+        };
+        constexpr uint32_t RA = 16, RD = 32;  // rows per task; a task's rows stay in L1 across the expert's tokens
         const size_t ta = I / RA;
+        // An expert with several tokens (prefill) unpacks each IQ3_S / Q4S row once (RowDot).
         eng.pool.launch(nj * ta, [&](size_t id) {
+            thread_local RowDot rg, ru;
             const size_t j = id / ta;
             const auto& jb = cpu_jobs[j];
+            const bool reuse = jb.toks.size() > 1;
             const uint32_t r0 = (uint32_t)(id % ta) * RA;
-            thread_local std::vector<float> gw, uw;
-            gw.resize((size_t)RA * H); uw.resize((size_t)RA * H);
-            const uint8_t* gp = lw.gate_exps_cpu.data + (size_t)jb.e * lw.gate_exp_bytes + (size_t)r0 * grb;
-            const uint8_t* up = lw.up_exps_cpu.data   + (size_t)jb.e * lw.up_exp_bytes   + (size_t)r0 * urb;
-            for (uint32_t r = 0; r < RA; ++r) {
-                dequantize_row(lw.gate_exps_cpu.type, gp + r * grb, gw.data() + (size_t)r * H, H);
-                dequantize_row(lw.up_exps_cpu.type,   up + r * urb, uw.data() + (size_t)r * H, H);
-            }
-            for (size_t ti = 0; ti < jb.toks.size(); ++ti) {
-                const float* x = X + (size_t)jb.toks[ti].first * H;
-                float* act = cpu_acts.data() + (aoff[j] + ti) * I + r0;
-                for (uint32_t r = 0; r < RA; ++r) {
-                    float g = vec_dot(GgmlType::F32, (const uint8_t*)(gw.data() + (size_t)r * H), x, H);
-                    float u = vec_dot(GgmlType::F32, (const uint8_t*)(uw.data() + (size_t)r * H), x, H);
-                    act[r] = g / (1.0f + std::exp(-g)) * u;
+            for (uint32_t r = r0; r < r0 + RA; ++r) {
+                set_row(rg, 0, jb.e, r, reuse);
+                set_row(ru, 1, jb.e, r, reuse);
+                for (size_t ti = 0; ti < jb.toks.size(); ++ti) {
+                    const BlockQ8K* xq = cpu_xq.data() + (size_t)jb.toks[ti].first * nbH;
+                    const float g = rg.dot(xq), u = ru.dot(xq);
+                    cpu_acts[(aoff[j] + ti) * I + r] = g / (1.0f + std::exp(-g)) * u;
                 }
             }
         });
+        if (submit) eng.vk.submit_batch();  // after launch: the workers already compute while the driver submits
         eng.pool.wait();
+        cpu_aq.resize(aoff[nj] * nbI);
+        for (size_t a = 0; a < aoff[nj]; ++a) quantize_row_q8k(cpu_acts.data() + a * I, cpu_aq.data() + a * nbI, I);
         eng.pool.launch(H / RD, [&](size_t id) {
+            thread_local RowDot rd;
             const uint32_t r0 = (uint32_t)id * RD;
-            thread_local std::vector<float> dw;
-            dw.resize((size_t)RD * I);
             for (size_t j = 0; j < nj; ++j) {
                 const auto& jb = cpu_jobs[j];
-                const uint8_t* dp = lw.down_exps_cpu.data + (size_t)jb.e * lw.down_exp_bytes + (size_t)r0 * drb;
-                for (uint32_t r = 0; r < RD; ++r) dequantize_row(lw.down_exps_cpu.type, dp + r * drb, dw.data() + (size_t)r * I, I);
-                for (size_t ti = 0; ti < jb.toks.size(); ++ti) {
-                    const float* act = cpu_acts.data() + (aoff[j] + ti) * I;
-                    float* out = cpu_out.data() + (size_t)jb.toks[ti].first * H + r0;
-                    const float w = jb.toks[ti].second;
-                    for (uint32_t r = 0; r < RD; ++r)
-                        out[r] += w * vec_dot(GgmlType::F32, (const uint8_t*)(dw.data() + (size_t)r * I), act, I);
+                for (uint32_t r = r0; r < r0 + RD; ++r) {
+                    set_row(rd, 2, jb.e, r, jb.toks.size() > 1);
+                    for (size_t ti = 0; ti < jb.toks.size(); ++ti)
+                        cpu_out[(size_t)jb.toks[ti].first * H + r] += jb.toks[ti].second * rd.dot(cpu_aq.data() + (aoff[j] + ti) * nbI);
                 }
             }
         });
         eng.pool.wait();
-        std::memcpy(buf_cpu_add.mapped, cpu_out.data(), cpu_out.size() * sizeof(float));
+        std::memcpy(dst, cpu_out.data(), cpu_out.size() * sizeof(float));
+    }
+
+    // Host side of a host_sync decode token, after its submit: per MoE layer, wait for the GPU's
+    // route record; if the token has CPU experts, compute them and release the result to the GPU.
+    // Returns early if the GPU gave up waiting (it then skips the remaining CPU results).
+    void hs_host_loop(Qwen35Engine& eng) {
+        auto& vk = eng.vk;
+        const uint32_t H = eng.cfg.hidden_size;
+        volatile const uint32_t* oflag = (volatile const uint32_t*)buf_hs_out.mapped;  // [0] seq, [1] GPU timeouts
+        volatile uint32_t* iflag = (volatile uint32_t*)buf_hs_in.mapped;
+        const float* slots = (const float*)buf_hs_out.mapped + HS_HDR;
+        float* cpu_res = (float*)buf_hs_in.mapped + HS_HDR;
+        for (uint32_t l = 0; l < eng.cfg.n_layers; ++l) {
+            if (lg[l].skip_layer) continue;
+            auto t0 = hclk::now();
+            for (uint32_t n = 1; oflag[0] < l + 1u && oflag[1] == 0; ++n) {
+                if ((n & 1023u) == 0) {
+                    VkResult fr = vk.vkWaitForFences(vk.device, 1, &vk.fence, VK_TRUE, 0);
+                    if (fr != VK_TIMEOUT && oflag[0] < l + 1u)
+                        throw std::runtime_error("hybrid MoE: submit ended without publishing layer " + std::to_string(l));
+                }
+                _mm_pause();
+            }
+            if (oflag[1] != 0) return;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            hyb_ms_sync += ms_since(t0); ++hyb_syncs;
+            t0 = hclk::now();
+            const float* slot = slots + (size_t)l * (32u + H);  // route record, then hnorm
+            collect_jobs(eng, l, slot, 1);
+            hyb_ms_route += ms_since(t0);
+            if (cpu_jobs.empty()) continue;
+            t0 = hclk::now();
+            run_cpu_experts(eng, l, 1, slot + 32, cpu_res, false);
+            _mm_sfence();  // the result (write-combined BAR) lands before the flag
+            iflag[0] = l + 1u;
+            _mm_sfence();
+            hyb_ms_cpu += ms_since(t0);
+        }
     }
 
     void forward_token(Qwen35Engine& eng, int32_t token_id, uint32_t pos, std::vector<float>* out_logits) {
@@ -749,10 +1081,17 @@ struct GpuGraph {
         struct ConvPC { uint32_t cdim, w_off, st_off; };
         struct GdnPC  { uint32_t st_off, par_off, z_off, ab_off; float eps; uint32_t neg_exp; };
         struct FullPC { uint32_t pos, max_ctx, k_off, v_off, kv_off, norm_off; float eps, theta; uint32_t chunk_size; };
-        struct RoutPC { uint32_t map_off, K_use; };
+        struct RoutPC { uint32_t map_off, K_use; float thr; uint32_t rec_off; };
         struct RExpPC { uint32_t M, K, slot_stride, rel_off, K_use; };
 
         vk.begin_batch();
+        swap_apply(eng);
+        hs_active = host_sync && (moe_cpu_thr < 1.0f || eng.track_exp_freq);
+        if (hs_active) {  // the GPU is idle here: reset the previous token's handoff flags
+            ((volatile uint32_t*)buf_hs_out.mapped)[0] = 0u;
+            ((volatile uint32_t*)buf_hs_out.mapped)[1] = 0u;
+            ((volatile uint32_t*)buf_hs_in.mapped)[0] = 0u;
+        }
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             const auto& lw = eng.layers[l];
             const auto& g  = lg[l];
@@ -827,12 +1166,12 @@ struct GpuGraph {
             vk.cmd_barrier();
 
             // 1-KiB router softmax/top-K + scale_sh in parallel
-            RoutPC rpc{g.exp_map_off, K_use};
+            RoutPC rpc{g.exp_map_off, K_use, moe_cpu_thr, REC_OFF};
             AddPC  spc{I, 2u};
             vk.cmd_dispatch(p_router, vk.pipe_layout_fused, ds_router,   &rpc, sizeof(rpc), 1);
             vk.cmd_dispatch(p_add,    vk.pipe_layout,       ds_scale_sh, &spc, sizeof(spc), (I + 255u) / 256u);
             vk.cmd_barrier();
-            hyb_mid(eng, l, 1, K_use);
+            hyb_mid(eng, l, 1);
 
             // Routed SwiGLU + Shared down_proj in parallel
             RExpPC repc{I, H, g.slot_stride, g.up_rel_off, K_use};
@@ -860,7 +1199,13 @@ struct GpuGraph {
         }
 
         vk.submit_batch();
+        const bool hs = hs_active;
+        hs_active = false;
+        if (hs) hs_host_loop(eng);
         vk.wait_batch();
+        if (hs && ((volatile const uint32_t*)buf_hs_out.mapped)[1] != 0)
+            fprintf(stderr, "[HYBRID] warning: the GPU timed out waiting for CPU experts; this token skipped some of them\n");
+        swap_decide(eng);
 
         if (out_logits) {
             out_logits->resize(cfg.vocab_size);
@@ -921,7 +1266,7 @@ struct GpuGraph {
         struct ConvBPC { uint32_t cdim, w_off, st_off, B, in_stride, out_stride; };
         struct GdnBPC  { uint32_t st_off, par_off, z_off, ab_off; float eps; uint32_t neg_exp, B, in_stride; };
         struct FullPC  { uint32_t pos0, max_ctx, k_off, v_off, kv_off, norm_off; float eps, theta; uint32_t nb; };
-        struct RoutPC  { uint32_t map_off, K_use; };
+        struct RoutPC  { uint32_t map_off, K_use; float thr; uint32_t rec_off; };
         struct RExpBPC { uint32_t M, K, slot_stride, rel_off, K_use, B, pad0, pad1; };
         struct RedPC   { uint32_t M, K_use; };
 
@@ -1042,12 +1387,12 @@ struct GpuGraph {
                 }
                 vk.cmd_barrier();
 
-                RoutPC rpc{g.exp_map_off, K_use};
+                RoutPC rpc{g.exp_map_off, K_use, moe_cpu_thr, REC_OFF};
                 AddPC spc{I, 2u};
                 vk.cmd_dispatch(p_router, vk.pipe_layout_fused, ds_router, &rpc, sizeof(rpc), B, 1, 1);
                 vk.cmd_dispatch(p_add,    vk.pipe_layout, ds_scale_sh, &spc, sizeof(spc), (I + 255u) / 256u, B, 1);
                 vk.cmd_barrier();
-                hyb_mid(eng, l, B, K_use);
+                hyb_mid(eng, l, B);
                 uint32_t n_slots = lw.cache_slots;
                 RExpBPC rswpc{I, H, g.slot_stride, g.up_rel_off, K_use, B, 0, 0};
                 GemmPC pcd{H, I, B, H, I, 1u, 0, 0};
