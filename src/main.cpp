@@ -79,9 +79,8 @@ int main(int argc, char** argv) {
             // Dynamic KV cache starts at min(ctx_len, 8192) (~45 MiB) and grows on demand up to 256K!
             uint32_t init_kv = std::min<uint32_t>(ctx_len, 8192u);
             uint64_t kv_mb = ((uint64_t)10 * 2 * init_kv * 72 * 4) / (1024 * 1024);
-            // Prefill scratch beyond the B=64 already in the 260 MiB base: ~60K floats/token (gpu_graph.hpp buffers).
-            uint64_t scratch_mb = ((uint64_t)(q35::GpuGraph::PREFILL_B - 64u) * 60200u * 4u + (1u << 20) - 1u) >> 20;
-            uint64_t base_res = 260 + kv_mb + scratch_mb;
+            uint64_t scratch_mb = ((uint64_t)(q35::GpuGraph::PREFILL_B - 64u) * 64300u * 4u + (1u << 20) - 1u) >> 20;
+            uint64_t base_res = 276 + kv_mb + scratch_mb;
             eng.reserve_vram_mb = (fast_q4 && base_res > 320) ? (base_res - 320) : (fast_q4 ? 0 : base_res);
         }
         if (!calibrate_path.empty()) eng.track_exp_freq = true;

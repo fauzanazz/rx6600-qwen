@@ -778,4 +778,102 @@ struct RowDot {
     }
 };
 
+#ifdef __AVX2__
+template <int N>
+inline void dotn_q4s_q8k_t(const BlockQ4S* x, const BlockQ8K* const* y, size_t nb, float* out) {
+    const __m256i m4 = _mm256_set1_epi8(0x0F);
+    __m256 accf[N];
+    for (int t = 0; t < N; ++t) accf[t] = _mm256_setzero_ps();
+    for (size_t i = 0; i < nb; ++i) {
+        __m256i acc[N];
+        for (int t = 0; t < N; ++t) acc[t] = _mm256_setzero_si256();
+        for (int p = 0; p < 4; ++p) {
+            const __m256i q = _mm256_loadu_si256((const __m256i*)(x[i].qs + 32 * p));
+            const __m256i lo = _mm256_and_si256(q, m4), hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+            const __m256i s1 = _mm256_set1_epi16(x[i].ls[2 * p]), s2 = _mm256_set1_epi16(x[i].ls[2 * p + 1]);
+            for (int t = 0; t < N; ++t) {
+                const int8_t* yq = y[t][i].qs + 64 * p;
+                const __m256i p1 = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*)yq));
+                const __m256i p2 = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*)(yq + 32)));
+                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p1, s1));
+                acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p2, s2));
+            }
+        }
+        const __m128i ls = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)x[i].ls));
+        const __m256i lsd = _mm256_set_m128i(_mm_unpackhi_epi16(ls, ls), _mm_unpacklo_epi16(ls, ls));
+        for (int t = 0; t < N; ++t) {
+            const __m256i corr = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)y[t][i].bsums), lsd);
+            const __m256i v = _mm256_sub_epi32(_mm256_slli_epi32(acc[t], 1), _mm256_sub_epi32(_mm256_slli_epi32(corr, 4), corr));
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(x[i].d * y[t][i].d), _mm256_cvtepi32_ps(v), accf[t]);
+        }
+    }
+    for (int t = 0; t < N; ++t) out[t] = hsum_f32x8(accf[t]);
+}
+
+template <int N>
+inline void dotn_q4k_q8k_t(const BlockQ4_K* x, const BlockQ8K* const* y, size_t nb, float* out) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    __m256 acc[N];
+    float accm[N];
+    for (int t = 0; t < N; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = 0.f; }
+    for (size_t i = 0; i < nb; ++i) {
+        uint8_t sc[8], m[8];
+        for (int j = 0; j < 8; ++j) get_scale_min_k4(j, x[i].scales, sc[j], m[j]);
+        __m256i sumi[N];
+        int summ[N];
+        for (int t = 0; t < N; ++t) {
+            const int16_t* bs = y[t][i].bsums;
+            sumi[t] = _mm256_setzero_si256();
+            summ[t] = 0;
+            for (int j = 0; j < 4; ++j)
+                summ[t] += m[2 * j] * (bs[4 * j + 0] + bs[4 * j + 1]) + m[2 * j + 1] * (bs[4 * j + 2] + bs[4 * j + 3]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            const __m256i q = _mm256_loadu_si256((const __m256i*)(x[i].qs + 32 * j));
+            const __m256i lo = _mm256_and_si256(q, m4), hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
+            const __m256i s1 = _mm256_set1_epi16(sc[2 * j]), s2 = _mm256_set1_epi16(sc[2 * j + 1]);
+            for (int t = 0; t < N; ++t) {
+                const int8_t* yq = y[t][i].qs + 64 * j;
+                const __m256i pl = _mm256_maddubs_epi16(lo, _mm256_loadu_si256((const __m256i*)yq));
+                const __m256i ph = _mm256_maddubs_epi16(hi, _mm256_loadu_si256((const __m256i*)(yq + 32)));
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(pl, s1));
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(ph, s2));
+            }
+        }
+        const float d = fp16_to_fp32(x[i].d), dmin = fp16_to_fp32(x[i].dmin);
+        for (int t = 0; t < N; ++t) {
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * y[t][i].d), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+            accm[t] += dmin * y[t][i].d * (float)summ[t];
+        }
+    }
+    for (int t = 0; t < N; ++t) out[t] = hsum_f32x8(acc[t]) - accm[t];
+}
+#endif
+
+inline void dotn_q4s_q8k(const BlockQ4S* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
+#ifdef __AVX2__
+    switch (n) {
+        case 1: dotn_q4s_q8k_t<1>(x, y, nb, out); return;
+        case 2: dotn_q4s_q8k_t<2>(x, y, nb, out); return;
+        case 3: dotn_q4s_q8k_t<3>(x, y, nb, out); return;
+        default: dotn_q4s_q8k_t<4>(x, y, nb, out); return;
+    }
+#else
+    for (int t = 0; t < n; ++t) out[t] = vec_dot_q4s_q8k(x, y[t], nb);
+#endif
+}
+
+inline void dotn_q4k_q8k(const BlockQ4_K* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
+#ifdef __AVX2__
+    switch (n) {
+        case 1: dotn_q4k_q8k_t<1>(x, y, nb, out); return;
+        case 2: dotn_q4k_q8k_t<2>(x, y, nb, out); return;
+        case 3: dotn_q4k_q8k_t<3>(x, y, nb, out); return;
+        default: dotn_q4k_q8k_t<4>(x, y, nb, out); return;
+    }
+#else
+    for (int t = 0; t < n; ++t) out[t] = vec_dot_q8k(GgmlType::Q4_K, (const uint8_t*)x, y[t], nb * 256);
+#endif
+}
+
 } // namespace q35

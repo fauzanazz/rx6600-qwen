@@ -121,8 +121,8 @@ struct GpuLayerGraph {
 };
 
 struct GpuGraph {
-    // Prefill tokens per batch; must match the s_bt/s_k caps in routed_*_batch.comp.
-    static constexpr uint32_t PREFILL_B = 256u;
+    static constexpr uint32_t PREFILL_B = 1024u;
+    static constexpr size_t PIPE_MIN_TOKENS = 64;
     bool ready = false;
     bool fast_q4 = false;
     bool lm_q4 = false;
@@ -336,8 +336,11 @@ struct GpuGraph {
             catch (...) { return vk.create_buffer(floats * sizeof(float), usage,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false); }
         };
-        buf_moe_rb  = mk_host((size_t)PREFILL_B * (H + 32u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        buf_cpu_add = mk_host((size_t)PREFILL_B * H, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        for (int z = 0; z < 2; ++z) {
+            buf_moe_rb[z]  = mk_host((size_t)PREFILL_B * (H + 32u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            buf_cpu_add[z] = mk_host((size_t)PREFILL_B * H, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            buf_h_park[z]  = mk_dev((size_t)PREFILL_B * H);
+        }
         // Decode handoff (moe_hostsync.comp), GPU-uncached: HostOut in host RAM (the host polls it),
         // HostIn in the BAR if possible (the GPU polls it).
         // debug: QWENVK_NO_HOSTSYNC=1 forces the fence-based decode handoff (A/B and fallback test)
@@ -436,7 +439,7 @@ struct GpuGraph {
         ds_qx_midsh  = vk.alloc_ds3(buf_mid_sh, 0, buf_xq, 0, buf_xq, 0);
         ds_scale_sh      = vk.alloc_ds3(buf_rlogits, 0, buf_mid_sh, 0, buf_mid_sh, 0);
         ds_reduce_routed = vk.alloc_ds3(buf_route, 0, buf_routed_out, 0, buf_h, 0);
-        ds_cpu_add       = vk.alloc_ds3(buf_cpu_add, 0, buf_h, 0, buf_h, 0);
+        for (int z = 0; z < 2; ++z) ds_cpu_add[z] = vk.alloc_ds3(buf_cpu_add[z], 0, buf_h, 0, buf_h, 0);
         if (host_sync) {
             ds_hs_pub = vk.alloc_ds4(buf_rlogits, 0, buf_hnorm, 0, buf_hs_out, 0, buf_hs_in, 0);
             ds_hs_add = vk.alloc_ds4(buf_rlogits, 0, buf_h, 0, buf_hs_out, 0, buf_hs_in, 0);
@@ -607,8 +610,6 @@ struct GpuGraph {
     // uncached experts exceeds moe_cpu_thr, it keeps the cached experts at their true weight and
     // marks the uncached ones for the CPU in a route record (layout in the shader). The CPU computes
     // them while the GPU runs the cached ones; the GPU then adds the CPU result to h.
-    // Prefill, and decode without host_sync: hyb_mid ends the submit and reads the records back,
-    // hyb_end runs the CPU experts and records the add (2 fence round trips per CPU layer).
     // Decode with host_sync: one submit per token. moe_hostsync.comp publishes each layer's record to
     // host memory and waits inside the command buffer for the CPU result (host side: hs_host_loop).
     // moe_cpu_thr >= 1 restores pure cache-only routing.
@@ -617,8 +618,8 @@ struct GpuGraph {
     static constexpr uint32_t HS_MAX_ITER = 500000u;       // GPU polls per CPU wait: 0.2-0.5 s, below the 2 s TDR
     struct HsPC { uint32_t mode, seq, rec_off, slot_off, N, max_iter; };
     float moe_cpu_thr = 0.15f;
-    VkBuf buf_moe_rb, buf_cpu_add;
-    VkDescriptorSet ds_cpu_add = VK_NULL_HANDLE;
+    VkBuf buf_moe_rb[2], buf_cpu_add[2], buf_h_park[2];
+    VkDescriptorSet ds_cpu_add[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     bool host_sync = false, hs_active = false;  // handoff available / used by the token being recorded
     VkBuf buf_hs_out, buf_hs_in;
     VkDescriptorSet ds_hs_pub = VK_NULL_HANDLE, ds_hs_add = VK_NULL_HANDLE;
@@ -847,7 +848,7 @@ struct GpuGraph {
 
     // Builds cpu_jobs / cpu_toks of layer l from B route records and counts stats. With
     // eng.track_exp_freq (--calibrate-cache) it also accumulates the exact router mass per expert.
-    void collect_jobs(Qwen35Engine& eng, uint32_t l, const float* recs, uint32_t B) {
+    void collect_jobs(Qwen35Engine& eng, uint32_t l, const float* recs, uint32_t B, uint32_t first_cpu_tok = 0) {
         cpu_jobs.clear();
         cpu_toks.clear();
         int32_t job_of[256];
@@ -871,7 +872,7 @@ struct GpuGraph {
                 for (uint32_t k = 0; k < 8u; ++k) if (r[16 + k] != 3.0f) f[(size_t)l * 256u + (uint32_t)r[k]] += r[8 + k];
             }
             if (route_dump) fwrite(r, sizeof(float), 16u, route_dump);
-            if (r[24] == 0.0f) continue;
+            if (r[24] == 0.0f || bt < first_cpu_tok) continue;
             ++moe_cpu_tok_layers;
             cpu_toks.push_back(bt);
             for (uint32_t k = 0; k < 8u; ++k) {
@@ -887,7 +888,7 @@ struct GpuGraph {
 
     // Call right after the router top-K barrier. host_sync decode: records the publish of the route
     // record. Otherwise: ends the current submit and reads back hnorm and the B route records.
-    void hyb_mid(Qwen35Engine& eng, uint32_t l, uint32_t B) {
+    void hyb_mid(Qwen35Engine& eng, uint32_t l, uint32_t B, uint32_t first_cpu_tok = 0) {
         cpu_pending = false;
         auto& vk = eng.vk;
         const uint32_t H = eng.cfg.hidden_size;
@@ -897,23 +898,33 @@ struct GpuGraph {
             return;
         }
         if (moe_cpu_thr >= 1.0f && !eng.track_exp_freq) return;
-        vk.cmd_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy c0{0, 0, (VkDeviceSize)B * H * sizeof(float)};
-        VkBufferCopy c1{(VkDeviceSize)REC_OFF * sizeof(float), (VkDeviceSize)PREFILL_B * H * sizeof(float), (VkDeviceSize)B * 32u * sizeof(float)};
-        vk.vkCmdCopyBuffer(vk.cmd, buf_hnorm.buffer, buf_moe_rb.buffer, 1, &c0);
-        vk.vkCmdCopyBuffer(vk.cmd, buf_rlogits.buffer, buf_moe_rb.buffer, 1, &c1);
-        vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        hyb_readback(eng, B, 0);
         auto t0 = hclk::now();
         vk.submit_batch();
         vk.wait_batch();
         vk.begin_batch();
         hyb_ms_sync += ms_since(t0); ++hyb_syncs;
-        t0 = hclk::now();
-        collect_jobs(eng, l, (const float*)buf_moe_rb.mapped + (size_t)PREFILL_B * H, B);
-        hyb_ms_route += ms_since(t0);
+        hyb_collect(eng, l, B, 0, first_cpu_tok);
         cpu_pending = !cpu_jobs.empty();
+    }
+
+    void hyb_readback(Qwen35Engine& eng, uint32_t B, int z) {
+        auto& vk = eng.vk;
+        const uint32_t H = eng.cfg.hidden_size;
+        vk.cmd_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                       VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy c0{0, 0, (VkDeviceSize)B * H * sizeof(float)};
+        VkBufferCopy c1{(VkDeviceSize)REC_OFF * sizeof(float), (VkDeviceSize)PREFILL_B * H * sizeof(float), (VkDeviceSize)B * 32u * sizeof(float)};
+        vk.vkCmdCopyBuffer(vk.cmd, buf_hnorm.buffer, buf_moe_rb[z].buffer, 1, &c0);
+        vk.vkCmdCopyBuffer(vk.cmd, buf_rlogits.buffer, buf_moe_rb[z].buffer, 1, &c1);
+        vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                       VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    }
+
+    void hyb_collect(Qwen35Engine& eng, uint32_t l, uint32_t B, int z, uint32_t first_cpu_tok) {
+        auto t0 = hclk::now();
+        collect_jobs(eng, l, (const float*)buf_moe_rb[z].mapped + (size_t)PREFILL_B * eng.cfg.hidden_size, B, first_cpu_tok);
+        hyb_ms_route += ms_since(t0);
     }
 
     // Call after the routed-expert output is in h. Runs the CPU experts while the GPU MoE
@@ -934,14 +945,14 @@ struct GpuGraph {
         if (!cpu_pending) return;
         cpu_pending = false;
         auto t0 = hclk::now();
-        run_cpu_experts(eng, l, B, (const float*)buf_moe_rb.mapped, (float*)buf_cpu_add.mapped, true);
+        run_cpu_experts(eng, l, B, (const float*)buf_moe_rb[0].mapped, (float*)buf_cpu_add[0].mapped, true);
         hyb_ms_cpu += ms_since(t0);
         t0 = hclk::now();
         vk.wait_batch();
         vk.begin_batch();
         hyb_ms_tail += ms_since(t0); ++hyb_syncs;
         struct { uint32_t N, mode; } apc{H, 0u};
-        vk.cmd_dispatch(vk.op_pipes.at("op_add"), vk.pipe_layout, ds_cpu_add, &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
+        vk.cmd_dispatch(vk.op_pipes.at("op_add"), vk.pipe_layout, ds_cpu_add[0], &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
         vk.cmd_barrier();
     }
 
@@ -962,30 +973,49 @@ struct GpuGraph {
         const TensorInfo* mt[3] = {&lw.gate_exps_cpu, &lw.up_exps_cpu, &lw.down_exps_cpu};
         const size_t mbytes[3] = {lw.gate_exp_bytes, lw.up_exp_bytes, lw.down_exp_bytes};
         const size_t mn[3] = {H, H, I};
-        // Row r of matrix t of expert e: its Q4S copy if there is one, else the GGUF row.
-        auto set_row = [&](RowDot& rd, int t, int32_t e, uint32_t r, bool reuse) {
+        auto row_dots = [&](RowDot& rd, int t, int32_t e, uint32_t r, const BlockQ8K* const* ys, size_t nt, float* out) {
+            const size_t nb = mn[t] / 256;
             const BlockQ4S* q = cpu_q4s.empty() ? nullptr : cpu_q4s[((size_t)l * 256u + (uint32_t)e) * 3u + t].get();
-            if (q) rd.set_q4s(q + (size_t)r * (mn[t] / 256), mn[t], reuse);
-            else   rd.set(mt[t]->type, mt[t]->data + (size_t)e * mbytes[t] + (size_t)r * mt[t]->row_bytes(), mn[t], reuse);
+            if (q) {
+                for (size_t i = 0; i < nt; i += 4) dotn_q4s_q8k(q + (size_t)r * nb, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
+                return;
+            }
+            const uint8_t* w = mt[t]->data + (size_t)e * mbytes[t] + (size_t)r * mt[t]->row_bytes();
+            if (mt[t]->type == GgmlType::Q4_K) {
+                for (size_t i = 0; i < nt; i += 4) dotn_q4k_q8k((const BlockQ4_K*)w, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
+                return;
+            }
+            rd.set(mt[t]->type, w, mn[t], nt > 1);
+            for (size_t i = 0; i < nt; ++i) out[i] = rd.dot(ys[i]);
         };
-        constexpr uint32_t RA = 16, RD = 32;  // rows per task; a task's rows stay in L1 across the expert's tokens
+        auto grouped = [&](int t, int32_t e) {
+            return (!cpu_q4s.empty() && cpu_q4s[((size_t)l * 256u + (uint32_t)e) * 3u + t]) || mt[t]->type == GgmlType::Q4_K;
+        };
+        constexpr uint32_t RA = 16, RD = 32;
         const size_t ta = I / RA;
-        // An expert with several tokens (prefill) unpacks each IQ3_S / Q4S row once (RowDot).
         eng.pool.launch(nj * ta, [&](size_t id) {
             thread_local RowDot rg, ru;
+            thread_local std::vector<const BlockQ8K*> ys;
+            thread_local std::vector<float> g, u;
             const size_t j = id / ta;
             const auto& jb = cpu_jobs[j];
-            const bool reuse = jb.toks.size() > 1;
+            const size_t nt = jb.toks.size();
+            ys.resize(nt); g.resize(RA * nt); u.resize(RA * nt);
+            for (size_t i = 0; i < nt; ++i) ys[i] = cpu_xq.data() + (size_t)jb.toks[i].first * nbH;
             const uint32_t r0 = (uint32_t)(id % ta) * RA;
-            for (uint32_t r = r0; r < r0 + RA; ++r) {
-                set_row(rg, 0, jb.e, r, reuse);
-                set_row(ru, 1, jb.e, r, reuse);
-                for (size_t ti = 0; ti < jb.toks.size(); ++ti) {
-                    const BlockQ8K* xq = cpu_xq.data() + (size_t)jb.toks[ti].first * nbH;
-                    const float g = rg.dot(xq), u = ru.dot(xq);
-                    cpu_acts[(aoff[j] + ti) * I + r] = g / (1.0f + std::exp(-g)) * u;
+            const size_t step = grouped(0, jb.e) && grouped(1, jb.e) ? 4 : nt;
+            for (size_t i = 0; i < nt; i += step) {
+                const size_t n = std::min(step, nt - i);
+                for (uint32_t k = 0; k < RA; ++k) {
+                    row_dots(rg, 0, jb.e, r0 + k, ys.data() + i, n, g.data() + k * nt + i);
+                    row_dots(ru, 1, jb.e, r0 + k, ys.data() + i, n, u.data() + k * nt + i);
                 }
             }
+            for (uint32_t k = 0; k < RA; ++k)
+                for (size_t i = 0; i < nt; ++i) {
+                    const float gv = g[k * nt + i];
+                    cpu_acts[(aoff[j] + i) * I + r0 + k] = gv / (1.0f + std::exp(-gv)) * u[k * nt + i];
+                }
         });
         if (submit) eng.vk.submit_batch();  // after launch: the workers already compute while the driver submits
         eng.pool.wait();
@@ -993,13 +1023,17 @@ struct GpuGraph {
         for (size_t a = 0; a < aoff[nj]; ++a) quantize_row_q8k(cpu_acts.data() + a * I, cpu_aq.data() + a * nbI, I);
         eng.pool.launch(H / RD, [&](size_t id) {
             thread_local RowDot rd;
+            thread_local std::vector<const BlockQ8K*> ys;
+            thread_local std::vector<float> s;
             const uint32_t r0 = (uint32_t)id * RD;
             for (size_t j = 0; j < nj; ++j) {
                 const auto& jb = cpu_jobs[j];
+                const size_t nt = jb.toks.size();
+                ys.resize(nt); s.resize(nt);
+                for (size_t i = 0; i < nt; ++i) ys[i] = cpu_aq.data() + (aoff[j] + i) * nbI;
                 for (uint32_t r = r0; r < r0 + RD; ++r) {
-                    set_row(rd, 2, jb.e, r, jb.toks.size() > 1);
-                    for (size_t ti = 0; ti < jb.toks.size(); ++ti)
-                        cpu_out[(size_t)jb.toks[ti].first * H + r] += jb.toks[ti].second * rd.dot(cpu_aq.data() + (aoff[j] + ti) * nbI);
+                    row_dots(rd, 2, jb.e, r, ys.data(), nt, s.data());
+                    for (size_t i = 0; i < nt; ++i) cpu_out[(size_t)jb.toks[i].first * H + r] += jb.toks[i].second * s[i];
                 }
             }
         });
@@ -1267,175 +1301,271 @@ struct GpuGraph {
         struct RExpBPC { uint32_t M, K, slot_stride, rel_off, K_use, B, pad0, pad1; };
         struct RedPC   { uint32_t M, K_use; };
 
-        size_t done = 0;
-        while (done < toks.size()) {
-            uint32_t B = (uint32_t)std::min<size_t>(PREFILL_B, toks.size() - done);
-            uint32_t cur_pos = pos0 + (uint32_t)done;
-            bool is_last_chunk = (done + B == toks.size());
-            if (B == 1u) {
-                forward_token(eng, toks[done], cur_pos, is_last_chunk ? out_logits : nullptr);
-                done += 1;
-                continue;
+        uint32_t B = 0, cur_pos = 0, btiles = 0;
+        // ds_i8 != null: int8 kernel on buf_xq (X must already be quantized by quant_x); q4f: weights are Q4_64
+        auto dispatch_gemm = [&](GgmlType t, bool use_q4f, VkDescriptorSet ds, VkDescriptorSet ds_i8, const GemmPC& pc) {
+            if (ds_i8 != VK_NULL_HANDLE) {
+                GemmPC pq = pc; pq.pad = XQ_DS_OFF;
+                VkPipeline p = use_q4f ? p_gq4i8 : t == GgmlType::Q8_0 ? p_gi8_q8 : t == GgmlType::Q4_K ? p_gi8_q4k : p_gi8_iq3;
+                vk.cmd_dispatch(p, vk.pipe_layout, ds_i8, &pq, sizeof(pq), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
+            } else if (t == GgmlType::IQ3_S || t == GgmlType::Q4_K) {
+                vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
+            } else {
+                uint32_t rt = (t == GgmlType::Q8_0) ? 64u : 4u; // q8_0 covers 64 rows/workgroup
+                vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + rt - 1u) / rt, btiles, 1);
             }
-            if (cur_pos + B > kv_cap && kv_cap < graph_max_ctx) {
-                uint32_t next_cap = kv_cap;
-                while (next_cap < cur_pos + B && next_cap < graph_max_ctx) next_cap = std::min(graph_max_ctx, next_cap * 2u);
-                grow_kv_cache(eng, next_cap, cur_pos);
+        };
+        auto quant_x = [&](VkDescriptorSet ds, uint32_t K, bool barrier = true) {
+            struct { uint32_t K, x_stride, ds_off; } qpc{K, K, XQ_DS_OFF};
+            vk.cmd_dispatch(p_qx, vk.pipe_layout, ds, &qpc, sizeof(qpc), B, 1, 1);
+            if (barrier) vk.cmd_barrier();
+        };
+        auto record_attn = [&](uint32_t l) {
+            const auto& lw = eng.layers[l];
+            const auto& g  = lg[l];
+            NormPC npc{H, g.attn_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
+            vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc, sizeof(npc), 1, B, 1);
+            vk.cmd_barrier();
+
+            if (g.is_full_attn) {
+                GemmPC pcq{lw.attn_q.M, H, B, 16384u, H, 0, 0, 0};
+                GemmPC pck{lw.attn_k.M, H, B, 16384u, H, 0, 0, 0};
+                GemmPC pcv{lw.attn_v.M, H, B, 16384u, H, 0, 0, 0};
+                quant_x(ds_qx_hnorm, H);
+                dispatch_gemm(lw.attn_q.type, g.attn_q_q4, g.ds_attn_q, g.ds_attn_q_i8, pcq);
+                dispatch_gemm(lw.attn_k.type, false, g.ds_attn_k, g.ds_attn_k_i8, pck);
+                dispatch_gemm(lw.attn_v.type, false, g.ds_attn_v, g.ds_attn_v_i8, pcv);
+                vk.cmd_barrier();
+
+                FullPC fpc{cur_pos, kv_cap, 8192u, 8192u + 512u, g.kv_cache_off, g.qk_norm_off, cfg.rms_eps, cfg.rope_theta, B};
+                vk.cmd_dispatch(p_kvw,    vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  B, 1);
+                vk.cmd_barrier();
+                vk.cmd_dispatch(p_full_b, vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  (B + 7u) / 8u, 1);  // 8 tokens per workgroup
+                vk.cmd_barrier();
+                GemmPC pco{H, 4096u, B, H, 4096u, 1u, 0, 0};
+                quant_x(ds_qx_core, 4096u);
+                dispatch_gemm(lw.attn_output.type, false, g.ds_attn_out, g.ds_attn_out_i8, pco);
+                vk.cmd_barrier();
+            } else {
+                GemmPC pc_qkv{8192u, H, B, 16384u, H, 0, 0, 0};
+                GemmPC pc_gat{4096u, H, B, 16384u, H, 0, 0, 0};
+                GemmPC pc_ab {64u,   H, B, 16384u, H, 0, g.ssm_ab_w_off, 0};
+                quant_x(ds_qx_hnorm, H);
+                dispatch_gemm(lw.attn_qkv.type, g.qkv_q4, g.ds_attn_qkv, g.ds_attn_qkv_i8, pc_qkv);
+                dispatch_gemm(lw.attn_gate.type, false, g.ds_attn_gate, g.ds_attn_gate_i8, pc_gat);
+                vk.cmd_dispatch(p_gf32, vk.pipe_layout, g.ds_ssm_ab, &pc_ab, sizeof(pc_ab), 64u / 4u, btiles, 1);
+                vk.cmd_barrier();
+
+                ConvBPC cpc{8192u, g.conv_w_off, g.conv_st_off, B, 16384u, 16384u};
+                vk.cmd_dispatch(p_conv_b, vk.pipe_layout_fused, ds_conv1d, &cpc, sizeof(cpc), 8192u / 64u);
+                vk.cmd_barrier();
+                GdnBPC gpc{g.ssm_st_off, g.ssm_par_off, 8192u, 12288u, cfg.rms_eps, eng.ssm_a_is_neg_exp ? 1u : 0u, B, 16384u};
+                vk.cmd_dispatch(p_gdn_pre, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 16, B, 1);
+                vk.cmd_barrier();
+                vk.cmd_dispatch(p_gdn_b, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, 128u / 64u, 1);  // CW = 64 columns
+                vk.cmd_barrier();
+                vk.cmd_dispatch(p_gdn_out, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, B, 1);
+                vk.cmd_barrier();
+                GemmPC pc_so{H, 4096u, B, H, 4096u, 1u, 0, 0};
+                quant_x(ds_qx_core, 4096u);
+                dispatch_gemm(lw.ssm_out.type, g.ssm_out_q4, g.ds_ssm_out, g.ds_ssm_out_i8, pc_so);
+                vk.cmd_barrier();
             }
 
-            // 1. Dequantize B token embeddings directly into BAR-mapped buf_h
+            // Post-attention RMSNorm + MoE
+            NormPC npc2{H, g.post_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
+            vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc2, sizeof(npc2), 1, B, 1);
+            vk.cmd_barrier();
+            if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) quant_x(ds_qx_hnorm, H);
+
+            GemmPC pcr{257u, H, B, 257u, H, 0, g.router_w_off, 0};
+            vk.cmd_dispatch(p_gf32, vk.pipe_layout, ds_router_mv, &pcr, sizeof(pcr), (257u + 3u) / 4u, btiles, 1);
+            GemmPC pcsh{I, H, B, I, H, 0, 0, 0};
+            VkPipeline p_gsw = (lw.ffn_gate_shexp.type == GgmlType::Q8_0) ? p_gsw_q8 : p_gsw_q4k;
+            if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) {
+                GemmPC pq = pcsh; pq.pad = XQ_DS_OFF;
+                VkPipeline p = (lw.ffn_gate_shexp.type == GgmlType::Q8_0) ? p_swi8_q8 : p_swi8_q4k;
+                vk.cmd_dispatch(p, vk.pipe_layout_fused, g.ds_shexp_swiglu_i8, &pq, sizeof(pq), (I + 31u) / 32u, (B + 63u) / 64u, 1);
+            } else {
+                vk.cmd_dispatch(p_gsw, vk.pipe_layout_fused, g.ds_shexp_swiglu, &pcsh, sizeof(pcsh), (I + 3u) / 4u, btiles, 1);
+            }
+            vk.cmd_barrier();
+
+            RoutPC rpc{g.exp_map_off, K_use, moe_cpu_thr, REC_OFF};
+            AddPC spc{I, 2u};
+            vk.cmd_dispatch(p_router, vk.pipe_layout_fused, ds_router, &rpc, sizeof(rpc), B, 1, 1);
+            vk.cmd_dispatch(p_add,    vk.pipe_layout, ds_scale_sh, &spc, sizeof(spc), (I + 255u) / 256u, B, 1);
+            vk.cmd_barrier();
+        };
+        auto record_moe = [&](uint32_t l) {
+            const auto& lw = eng.layers[l];
+            const auto& g  = lg[l];
+            uint32_t n_slots = lw.cache_slots;
+            RExpBPC rswpc{I, H, g.slot_stride, g.up_rel_off, K_use, B, 0, 0};
+            GemmPC pcd{H, I, B, H, I, 1u, 0, 0};
+            struct { uint32_t n_slots, K, K_use, B; } prpc{n_slots, H, K_use, B};
+            vk.cmd_dispatch(p_moe_prep, vk.pipe_layout_fused, ds_moe_prep, &prpc, sizeof(prpc), n_slots + B, 1, 1);
+            if (g.ds_shexp_down_i8 != VK_NULL_HANDLE) quant_x(ds_qx_midsh, I, false);
+            vk.cmd_barrier();
+            vk.cmd_dispatch(p_rswi_b, vk.pipe_layout_fused, g.ds_routed_swiglu_b, &rswpc, sizeof(rswpc), (I + 31u) / 32u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
+            dispatch_gemm(lw.ffn_down_shexp.type, false, g.ds_shexp_down, g.ds_shexp_down_i8, pcd);
+            vk.cmd_barrier();
+            struct { uint32_t I, H, B; } qapc{I, H, B};
+            vk.cmd_dispatch(p_moe_qact, vk.pipe_layout_fused, ds_moe_qact, &qapc, sizeof(qapc), B * 8u, 1, 1);   // mid_exp -> int8
+            vk.cmd_barrier();
+            RExpBPC rdpc{H, I, g.slot_stride, g.down_rel_off, K_use, B, 0, 0};
+            VkPipeline p_rd_b = (lw.down_exps_cpu.type == GgmlType::Q4_K) ? p_rd_q4k_b : p_rd_iq3_b;
+            vk.cmd_dispatch(p_rd_b, vk.pipe_layout_fused, g.ds_routed_down_b, &rdpc, sizeof(rdpc), (H + 63u) / 64u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
+            vk.cmd_barrier();
+            RedPC redpc{H, K_use};
+            vk.cmd_dispatch(p_red_r, vk.pipe_layout, ds_reduce_routed, &redpc, sizeof(redpc), (H + 255u) / 256u, B, 1);
+            vk.cmd_barrier();
+        };
+        auto record_logits = [&]() {
+            // Copy last token's hidden state h[(B-1)*H .. B*H] to h[0..H], then run final norm + lm_head
+            VkBufferCopy cp{(VkDeviceSize)(B - 1u) * H * sizeof(float), 0, (VkDeviceSize)H * sizeof(float)};
+            vk.vkCmdCopyBuffer(vk.cmd, buf_h.buffer, buf_h.buffer, 1, &cp);
+            vk.cmd_barrier();
+
+            NormPC npc_out{H, out_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
+            vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc_out, sizeof(npc_out), 1);
+            vk.cmd_barrier();
+
+            MatvecPC pclm{cfg.vocab_size, H, 0, 1.0f, 0};
+            if (lm_q4) vk.cmd_dispatch(p_q4f, vk.pipe_layout, ds_lm_head, &pclm, sizeof(pclm), cfg.vocab_size);
+            else       vk.cmd_dispatch(vk.pipelines.at((uint32_t)eng.output_weight.type), vk.pipe_layout, ds_lm_head, &pclm, sizeof(pclm), (cfg.vocab_size + 3u) / 4u);
+        };
+        auto read_logits = [&]() {
+            out_logits->resize(cfg.vocab_size);
+            std::memcpy(out_logits->data(), vk.buf_y.mapped, cfg.vocab_size * sizeof(float));
+        };
+        auto set_chunk = [&](size_t off, size_t len) {
+            B = (uint32_t)len;
+            cur_pos = pos0 + (uint32_t)off;
+            btiles = (B + 7u) / 8u;
+        };
+        auto ensure_kv = [&](uint32_t end_pos, uint32_t valid_tokens) {
+            if (end_pos <= kv_cap || kv_cap >= graph_max_ctx) return;
+            uint32_t next_cap = kv_cap;
+            while (next_cap < end_pos && next_cap < graph_max_ctx) next_cap = std::min(graph_max_ctx, next_cap * 2u);
+            grow_kv_cache(eng, next_cap, valid_tokens);
+        };
+        auto load_embeddings = [&](size_t off) {
             float* h_ptr = (float*)buf_h.mapped;
-            for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t b = 0; b < B; ++b)
                 dequantize_row(eng.token_embd_cpu.type,
-                               eng.token_embd_cpu.data + (size_t)toks[done + b] * eng.token_embd_cpu.row_bytes(),
+                               eng.token_embd_cpu.data + (size_t)toks[off + b] * eng.token_embd_cpu.row_bytes(),
                                h_ptr + (size_t)b * H, H);
-            }
+        };
+        auto copy_h = [&](const VkBuf& src, const VkBuf& dst) {
+            vk.cmd_barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkBufferCopy cp{0, 0, (VkDeviceSize)B * H * sizeof(float)};
+            vk.vkCmdCopyBuffer(vk.cmd, src.buffer, dst.buffer, 1, &cp);
+            vk.cmd_barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        };
+        uint32_t last_l = 0;
+        for (uint32_t l = 0; l < cfg.n_layers; ++l) if (!lg[l].skip_layer) last_l = l;
+        auto first_cpu_tok = [&](uint32_t l, bool logits) { return l != last_l ? 0u : logits ? B - 1u : B; };
+        const size_t n = toks.size();
+        const bool pipelined = (moe_cpu_thr < 1.0f || eng.track_exp_freq) && n >= PIPE_MIN_TOKENS;
+        size_t nc = (n + PREFILL_B - 1) / PREFILL_B;
+        if (pipelined) nc += nc & 1u;
+        auto chunk_off = [&](size_t c) { return c * n / nc; };
 
-            uint32_t btiles = (B + 7u) / 8u;
-            // ds_i8 != null: int8 kernel on buf_xq (X must already be quantized by quant_x); q4f: weights are Q4_64
-            auto dispatch_gemm = [&](GgmlType t, bool use_q4f, VkDescriptorSet ds, VkDescriptorSet ds_i8, const GemmPC& pc) {
-                if (ds_i8 != VK_NULL_HANDLE) {
-                    GemmPC pq = pc; pq.pad = XQ_DS_OFF;
-                    VkPipeline p = use_q4f ? p_gq4i8 : t == GgmlType::Q8_0 ? p_gi8_q8 : t == GgmlType::Q4_K ? p_gi8_q4k : p_gi8_iq3;
-                    vk.cmd_dispatch(p, vk.pipe_layout, ds_i8, &pq, sizeof(pq), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
-                } else if (t == GgmlType::IQ3_S || t == GgmlType::Q4_K) {
-                    vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
-                } else {
-                    uint32_t rt = (t == GgmlType::Q8_0) ? 64u : 4u; // q8_0 covers 64 rows/workgroup
-                    vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + rt - 1u) / rt, btiles, 1);
+        if (!pipelined) {
+            for (size_t c = 0; c < nc; ++c) {
+                const size_t off = chunk_off(c);
+                set_chunk(off, chunk_off(c + 1) - off);
+                const bool logits = out_logits && off + B == n;
+                if (B == 1u) {
+                    forward_token(eng, toks[off], cur_pos, logits ? out_logits : nullptr);
+                    continue;
                 }
+                ensure_kv(cur_pos + B, cur_pos);
+                load_embeddings(off);
+                vk.begin_batch();
+                for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                    if (lg[l].skip_layer) continue;
+                    record_attn(l);
+                    hyb_mid(eng, l, B, first_cpu_tok(l, logits));
+                    record_moe(l);
+                    hyb_end(eng, l, B);
+                }
+                if (logits) record_logits();
+                vk.submit_batch();
+                vk.wait_batch();
+                if (logits) read_logits();
+            }
+            return;
+        }
+
+        for (size_t c = 0; c < nc; c += 2) {
+            struct Lane { size_t off, len; bool fresh, pending, logits; } ln[2];
+            for (int z = 0; z < 2; ++z) {
+                ln[z].off = chunk_off(c + z);
+                ln[z].len = chunk_off(c + z + 1) - ln[z].off;
+                ln[z].fresh = true;
+                ln[z].pending = false;
+                ln[z].logits = out_logits && ln[z].off + ln[z].len == n;
+            }
+            ensure_kv(pos0 + (uint32_t)(ln[1].off + ln[1].len), pos0 + (uint32_t)ln[0].off);
+            int resident = -1, cpu_z = -1;
+            uint32_t cpu_l = 0;
+            auto run_cpu = [&]() {
+                if (cpu_z < 0) return;
+                auto t0 = hclk::now();
+                run_cpu_experts(eng, cpu_l, (uint32_t)ln[cpu_z].len, (const float*)buf_moe_rb[cpu_z].mapped,
+                                (float*)buf_cpu_add[cpu_z].mapped, false);
+                hyb_ms_cpu += ms_since(t0);
+                ln[cpu_z].pending = true;
+                cpu_z = -1;
             };
-            auto quant_x = [&](VkDescriptorSet ds, uint32_t K, bool barrier = true) {
-                struct { uint32_t K, x_stride, ds_off; } qpc{K, K, XQ_DS_OFF};
-                vk.cmd_dispatch(p_qx, vk.pipe_layout, ds, &qpc, sizeof(qpc), B, 1, 1);
-                if (barrier) vk.cmd_barrier();
+            auto bind_lane = [&](int z) {
+                set_chunk(ln[z].off, ln[z].len);
+                if (resident != z && !ln[z].fresh) copy_h(buf_h_park[z], buf_h);
+                resident = z;
+                ln[z].fresh = false;
+                if (!ln[z].pending) return;
+                struct { uint32_t N, mode; } apc{H, 0u};
+                vk.cmd_dispatch(p_add, vk.pipe_layout, ds_cpu_add[z], &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
+                vk.cmd_barrier();
+                ln[z].pending = false;
             };
-            vk.begin_batch();
             for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-                const auto& lw = eng.layers[l];
-                const auto& g  = lg[l];
-                if (g.skip_layer) continue;
-
-                NormPC npc{H, g.attn_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
-                vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc, sizeof(npc), 1, B, 1);
-                vk.cmd_barrier();
-
-                if (g.is_full_attn) {
-                    GemmPC pcq{lw.attn_q.M, H, B, 16384u, H, 0, 0, 0};
-                    GemmPC pck{lw.attn_k.M, H, B, 16384u, H, 0, 0, 0};
-                    GemmPC pcv{lw.attn_v.M, H, B, 16384u, H, 0, 0, 0};
-                    quant_x(ds_qx_hnorm, H);
-                    dispatch_gemm(lw.attn_q.type, g.attn_q_q4, g.ds_attn_q, g.ds_attn_q_i8, pcq);
-                    dispatch_gemm(lw.attn_k.type, false, g.ds_attn_k, g.ds_attn_k_i8, pck);
-                    dispatch_gemm(lw.attn_v.type, false, g.ds_attn_v, g.ds_attn_v_i8, pcv);
-                    vk.cmd_barrier();
-
-                    FullPC fpc{cur_pos, kv_cap, 8192u, 8192u + 512u, g.kv_cache_off, g.qk_norm_off, cfg.rms_eps, cfg.rope_theta, B};
-                    vk.cmd_dispatch(p_kvw,    vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  B, 1);
-                    vk.cmd_barrier();
-                    vk.cmd_dispatch(p_full_b, vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  (B + 7u) / 8u, 1);  // 8 tokens per workgroup
-                    vk.cmd_barrier();
-                    GemmPC pco{H, 4096u, B, H, 4096u, 1u, 0, 0};
-                    quant_x(ds_qx_core, 4096u);
-                    dispatch_gemm(lw.attn_output.type, false, g.ds_attn_out, g.ds_attn_out_i8, pco);
-                    vk.cmd_barrier();
-                } else {
-                    GemmPC pc_qkv{8192u, H, B, 16384u, H, 0, 0, 0};
-                    GemmPC pc_gat{4096u, H, B, 16384u, H, 0, 0, 0};
-                    GemmPC pc_ab {64u,   H, B, 16384u, H, 0, g.ssm_ab_w_off, 0};
-                    quant_x(ds_qx_hnorm, H);
-                    dispatch_gemm(lw.attn_qkv.type, g.qkv_q4, g.ds_attn_qkv, g.ds_attn_qkv_i8, pc_qkv);
-                    dispatch_gemm(lw.attn_gate.type, false, g.ds_attn_gate, g.ds_attn_gate_i8, pc_gat);
-                    vk.cmd_dispatch(p_gf32, vk.pipe_layout, g.ds_ssm_ab, &pc_ab, sizeof(pc_ab), 64u / 4u, btiles, 1);
-                    vk.cmd_barrier();
-
-                    ConvBPC cpc{8192u, g.conv_w_off, g.conv_st_off, B, 16384u, 16384u};
-                    vk.cmd_dispatch(p_conv_b, vk.pipe_layout_fused, ds_conv1d, &cpc, sizeof(cpc), 8192u / 64u);
-                    vk.cmd_barrier();
-                    GdnBPC gpc{g.ssm_st_off, g.ssm_par_off, 8192u, 12288u, cfg.rms_eps, eng.ssm_a_is_neg_exp ? 1u : 0u, B, 16384u};
-                    vk.cmd_dispatch(p_gdn_pre, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 16, B, 1);
-                    vk.cmd_barrier();
-                    vk.cmd_dispatch(p_gdn_b, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, 128u / 64u, 1);  // CW = 64 columns
-                    vk.cmd_barrier();
-                    vk.cmd_dispatch(p_gdn_out, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, B, 1);
-                    vk.cmd_barrier();
-                    GemmPC pc_so{H, 4096u, B, H, 4096u, 1u, 0, 0};
-                    quant_x(ds_qx_core, 4096u);
-                    dispatch_gemm(lw.ssm_out.type, g.ssm_out_q4, g.ds_ssm_out, g.ds_ssm_out_i8, pc_so);
-                    vk.cmd_barrier();
+                if (lg[l].skip_layer) continue;
+                for (int z = 0; z < 2; ++z) {
+                    if (ln[z].fresh) {
+                        set_chunk(ln[z].off, ln[z].len);
+                        load_embeddings(ln[z].off);
+                    }
+                    vk.begin_batch();
+                    bind_lane(z);
+                    record_attn(l);
+                    hyb_readback(eng, B, z);
+                    record_moe(l);
+                    copy_h(buf_h, buf_h_park[z]);
+                    vk.submit_batch();
+                    run_cpu();
+                    auto t0 = hclk::now();
+                    vk.wait_batch();
+                    hyb_ms_sync += ms_since(t0);
+                    ++hyb_syncs;
+                    hyb_collect(eng, l, B, z, first_cpu_tok(l, ln[z].logits));
+                    if (!cpu_jobs.empty()) { cpu_z = z; cpu_l = l; }
                 }
-
-                // Post-attention RMSNorm + MoE
-                NormPC npc2{H, g.post_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
-                vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc2, sizeof(npc2), 1, B, 1);
-                vk.cmd_barrier();
-                if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) quant_x(ds_qx_hnorm, H);
-
-                GemmPC pcr{257u, H, B, 257u, H, 0, g.router_w_off, 0};
-                vk.cmd_dispatch(p_gf32, vk.pipe_layout, ds_router_mv, &pcr, sizeof(pcr), (257u + 3u) / 4u, btiles, 1);
-                GemmPC pcsh{I, H, B, I, H, 0, 0, 0};
-                VkPipeline p_gsw = (lw.ffn_gate_shexp.type == GgmlType::Q8_0) ? p_gsw_q8 : p_gsw_q4k;
-                if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) {
-                    GemmPC pq = pcsh; pq.pad = XQ_DS_OFF;
-                    VkPipeline p = (lw.ffn_gate_shexp.type == GgmlType::Q8_0) ? p_swi8_q8 : p_swi8_q4k;
-                    vk.cmd_dispatch(p, vk.pipe_layout_fused, g.ds_shexp_swiglu_i8, &pq, sizeof(pq), (I + 31u) / 32u, (B + 63u) / 64u, 1);
-                } else {
-                    vk.cmd_dispatch(p_gsw, vk.pipe_layout_fused, g.ds_shexp_swiglu, &pcsh, sizeof(pcsh), (I + 3u) / 4u, btiles, 1);
-                }
-                vk.cmd_barrier();
-
-                RoutPC rpc{g.exp_map_off, K_use, moe_cpu_thr, REC_OFF};
-                AddPC spc{I, 2u};
-                vk.cmd_dispatch(p_router, vk.pipe_layout_fused, ds_router, &rpc, sizeof(rpc), B, 1, 1);
-                vk.cmd_dispatch(p_add,    vk.pipe_layout, ds_scale_sh, &spc, sizeof(spc), (I + 255u) / 256u, B, 1);
-                vk.cmd_barrier();
-                hyb_mid(eng, l, B);
-                uint32_t n_slots = lw.cache_slots;
-                RExpBPC rswpc{I, H, g.slot_stride, g.up_rel_off, K_use, B, 0, 0};
-                GemmPC pcd{H, I, B, H, I, 1u, 0, 0};
-                struct { uint32_t n_slots, K, K_use, B; } prpc{n_slots, H, K_use, B};
-                vk.cmd_dispatch(p_moe_prep, vk.pipe_layout_fused, ds_moe_prep, &prpc, sizeof(prpc), n_slots + B, 1, 1);
-                if (g.ds_shexp_down_i8 != VK_NULL_HANDLE) quant_x(ds_qx_midsh, I, false);
-                vk.cmd_barrier();
-                vk.cmd_dispatch(p_rswi_b, vk.pipe_layout_fused, g.ds_routed_swiglu_b, &rswpc, sizeof(rswpc), (I + 31u) / 32u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
-                dispatch_gemm(lw.ffn_down_shexp.type, false, g.ds_shexp_down, g.ds_shexp_down_i8, pcd);
-                vk.cmd_barrier();
-                struct { uint32_t I, H, B; } qapc{I, H, B};
-                vk.cmd_dispatch(p_moe_qact, vk.pipe_layout_fused, ds_moe_qact, &qapc, sizeof(qapc), B * 8u, 1, 1);   // mid_exp -> int8
-                vk.cmd_barrier();
-                RExpBPC rdpc{H, I, g.slot_stride, g.down_rel_off, K_use, B, 0, 0};
-                VkPipeline p_rd_b = (lw.down_exps_cpu.type == GgmlType::Q4_K) ? p_rd_q4k_b : p_rd_iq3_b;
-                vk.cmd_dispatch(p_rd_b, vk.pipe_layout_fused, g.ds_routed_down_b, &rdpc, sizeof(rdpc), (H + 63u) / 64u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
-                vk.cmd_barrier();
-                RedPC redpc{H, K_use};
-                vk.cmd_dispatch(p_red_r, vk.pipe_layout, ds_reduce_routed, &redpc, sizeof(redpc), (H + 255u) / 256u, B, 1);
-                vk.cmd_barrier();
-                hyb_end(eng, l, B);
             }
-
-            if (is_last_chunk && out_logits) {
-                // Copy last token's hidden state h[(B-1)*H .. B*H] to h[0..H], then run final norm + lm_head
-                VkBufferCopy cp{(VkDeviceSize)(B - 1u) * H * sizeof(float), 0, (VkDeviceSize)H * sizeof(float)};
-                vk.vkCmdCopyBuffer(vk.cmd, buf_h.buffer, buf_h.buffer, 1, &cp);
-                vk.cmd_barrier();
-
-                NormPC npc_out{H, out_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
-                vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc_out, sizeof(npc_out), 1);
-                vk.cmd_barrier();
-
-                MatvecPC pclm{cfg.vocab_size, H, 0, 1.0f, 0};
-                if (lm_q4) vk.cmd_dispatch(p_q4f, vk.pipe_layout, ds_lm_head, &pclm, sizeof(pclm), cfg.vocab_size);
-                else       vk.cmd_dispatch(vk.pipelines.at((uint32_t)eng.output_weight.type), vk.pipe_layout, ds_lm_head, &pclm, sizeof(pclm), (cfg.vocab_size + 3u) / 4u);
+            run_cpu();
+            for (int z = 0; z < 2; ++z) {
+                if (!ln[z].logits) continue;
+                vk.begin_batch();
+                bind_lane(z);
+                record_logits();
+                vk.submit_batch();
+                vk.wait_batch();
+                read_logits();
             }
-
-            vk.submit_batch();
-            vk.wait_batch();
-
-            if (is_last_chunk && out_logits) {
-                out_logits->resize(cfg.vocab_size);
-                std::memcpy(out_logits->data(), vk.buf_y.mapped, cfg.vocab_size * sizeof(float));
-            }
-            done += B;
         }
     }
 };
