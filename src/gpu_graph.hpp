@@ -1277,6 +1277,8 @@ struct GpuGraph {
                 vk.cmd_dispatch(p, vk.pipe_layout, ds_i8, &pq, sizeof(pq), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
             } else if (t == GgmlType::IQ3_S || t == GgmlType::Q4_K) {
                 vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
+            } else if (t == GgmlType::F32) {
+                vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + 63u) / 64u, (B + 31u) / 32u, 1);
             } else {
                 uint32_t rt = (t == GgmlType::Q8_0) ? 64u : 4u;
                 vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + rt - 1u) / rt, btiles, 1);
@@ -1320,7 +1322,7 @@ struct GpuGraph {
                 quant_x(ds_qx_hnorm, H);
                 dispatch_gemm(lw.attn_qkv.type, g.qkv_q4, g.ds_attn_qkv, g.ds_attn_qkv_i8, pc_qkv);
                 dispatch_gemm(lw.attn_gate.type, false, g.ds_attn_gate, g.ds_attn_gate_i8, pc_gat);
-                vk.cmd_dispatch(p_gf32, vk.pipe_layout, g.ds_ssm_ab, &pc_ab, sizeof(pc_ab), 64u / 4u, btiles, 1);
+                vk.cmd_dispatch(p_gf32, vk.pipe_layout, g.ds_ssm_ab, &pc_ab, sizeof(pc_ab), 1, (B + 31u) / 32u, 1);
                 vk.cmd_barrier();
 
                 ConvBPC cpc{8192u, g.conv_w_off, g.conv_st_off, B, 16384u, 16384u};
@@ -1345,7 +1347,7 @@ struct GpuGraph {
             if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) quant_x(ds_qx_hnorm, H);
 
             GemmPC pcr{257u, H, B, 257u, H, 0, g.router_w_off, 0};
-            vk.cmd_dispatch(p_gf32, vk.pipe_layout, ds_router_mv, &pcr, sizeof(pcr), (257u + 3u) / 4u, btiles, 1);
+            vk.cmd_dispatch(p_gf32, vk.pipe_layout, ds_router_mv, &pcr, sizeof(pcr), (257u + 63u) / 64u, (B + 31u) / 32u, 1);
             GemmPC pcsh{I, H, B, I, H, 0, 0, 0};
             VkPipeline p_gsw = (lw.ffn_gate_shexp.type == GgmlType::Q8_0) ? p_gsw_q8 : p_gsw_q4k;
             if (g.ds_shexp_swiglu_i8 != VK_NULL_HANDLE) {

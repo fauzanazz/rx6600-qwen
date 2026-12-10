@@ -1,34 +1,48 @@
 #version 460
-#extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_clustered : require
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(std430, binding = 0) readonly buffer BufW { float w[]; };
 layout(std430, binding = 1) readonly buffer BufX { float x[]; };
 layout(std430, binding = 2) buffer BufY { float y[]; };
 layout(push_constant) uniform PC {
     uint M, K, B, y_stride, x_stride, add_mode, w_off_f32, pad;
 } pc;
-
+shared float Ws[16u * 68u];
+shared float Xs[16u * 36u];
 void main() {
-    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
-    uint b0  = gl_WorkGroupID.y * 8u;
-    if (row >= pc.M || b0 >= pc.B) return;
-    uint bn  = min(8u, pc.B - b0);
     uint tid = gl_LocalInvocationID.x;
-    uint row_base = pc.w_off_f32 + row * pc.K;
-
-    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-
-    for (uint i = tid; i < pc.K; i += 32u) {
-        float wv = w[row_base + i];
-        for (uint t = 0u; t < bn; ++t) acc[t] += wv * x[(b0 + t) * pc.x_stride + i];
+    uint m0 = gl_WorkGroupID.x * 64u, b0 = gl_WorkGroupID.y * 32u;
+    uint tr = tid / (32u / 4u), tb = tid % (32u / 4u);
+    precise vec4 acc[4u];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = vec4(0.0);
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        [[unroll]] for (uint j = 0u; j < 64u * 16u / 128; ++j) {
+            uint e = tid + j * 128, r = e >> 4u, kk = e & 15u, row = m0 + r, k = k0 + kk;
+            Ws[kk * 68u + r] = (row < pc.M && k < pc.K) ? w[pc.w_off_f32 + row * pc.K + k] : 0.0;
+        }
+        [[unroll]] for (uint j = 0u; j < 32u * 16u / 128; ++j) {
+            uint e = tid + j * 128, t = e >> 4u, kk = e & 15u, tok = b0 + t, k = k0 + kk;
+            Xs[kk * 36u + t] = (tok < pc.B && k < pc.K) ? x[tok * pc.x_stride + k] : 0.0;
+        }
+        barrier();
+        precise vec4 part[4u];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) part[r] = vec4(0.0);
+        [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+            vec4 b = vec4(Xs[kk * 36u + tb * 4u], Xs[kk * 36u + tb * 4u + 1u], Xs[kk * 36u + tb * 4u + 2u], Xs[kk * 36u + tb * 4u + 3u]);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) part[r] = fma(vec4(Ws[kk * 68u + tr * 4u + r]), b, part[r]);
+        }
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] += part[r];
+        barrier();
     }
-    for (uint t = 0u; t < bn; ++t) {
-        float tot = subgroupClusteredAdd(acc[t], 32u);
-        if (tid == 0u) {
-            uint yi = (b0 + t) * pc.y_stride + row;
-            if (pc.add_mode != 0u) y[yi] += tot;
-            else y[yi] = tot;
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        uint row = m0 + tr * 4u + r;
+        if (row >= pc.M) continue;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint tok = b0 + tb * 4u + t;
+            if (tok >= pc.B) continue;
+            uint yi = tok * pc.y_stride + row;
+            if (pc.add_mode != 0u) y[yi] += acc[r][t];
+            else y[yi] = acc[r][t];
         }
     }
 }
