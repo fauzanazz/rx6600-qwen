@@ -50,6 +50,11 @@ int main() {
                 got3 = vec_dot_q4s_q8k(q4.data(), y.data(), nb);
                 rd.set_q4s(q4.data(), n, true);
                 got4 = rd.dot(y.data());
+            } else {
+                const BlockQ8K* yp = y.data();
+                float s;
+                dotn_q8k((const BlockQ4_K*)w.data(), &yp, 1, nb, &s);
+                got3 = s;
             }
             worst_int = std::max({worst_int, std::fabs(got - ref_q) / mag, std::fabs(got2 - ref_q) / mag,
                                   std::fabs(got3 - ref_q) / mag, std::fabs(got4 - ref_q) / mag});
@@ -58,6 +63,47 @@ int main() {
         bool ok = worst_int < 1e-5 && worst_q < 1e-2;
         fails += !ok;
         printf("%-6s kernel err %.2e  quant err %.2e  %s\n", t == GgmlType::IQ3_S ? "IQ3_S" : "Q4_K", worst_int, worst_q, ok ? "OK" : "FAIL");
+    }
+    for (GgmlType t : {GgmlType::IQ3_S, GgmlType::Q4_K}) {
+        const size_t n = 512, nb = n / 256, bb = ggml_type_byte_size(t), stride = 16;
+        double worst = 0;
+        for (int trial = 0; trial < 50; ++trial) {
+            std::vector<uint8_t> w(8 * nb * bb);
+            for (auto& b : w) b = (uint8_t)rng();
+            for (size_t i = 0; i < 8 * nb; ++i) {
+                uint16_t d = fp16(), dm = fp16();
+                std::memcpy(&w[i * bb], &d, 2);
+                if (t == GgmlType::Q4_K) std::memcpy(&w[i * bb + 2], &dm, 2);
+            }
+            std::vector<BlockQ4S> q4(8 * nb);
+            if (t == GgmlType::IQ3_S) transcode_iq3s_q4s((const BlockIQ3_S*)w.data(), q4.data(), 8 * nb);
+            std::vector<float> x(4 * n);
+            for (auto& v : x) v = ux(rng);
+            std::vector<BlockQ8K> y(4 * nb);
+            quantize_row_q8k(x.data(), y.data(), 4 * n);
+            const BlockQ8K* ys[4] = {&y[0], &y[nb], &y[2 * nb], &y[3 * nb]};
+            const uint32_t tk[4] = {3, 0, 2, 1};
+            const float tw[4] = {0.5f, -1.25f, 2.0f, 0.75f};
+            auto check = [&](const auto* q) {
+                for (int cnt = 1; cnt <= 4; ++cnt) {
+                    std::vector<float> acc(4 * stride, 0.25f), ref(acc);
+                    dotn_q8k_rows8(q, nb, ys, cnt, tk, tw, acc.data(), stride);
+                    double mag = 1e-30;
+                    for (int i = 0; i < cnt; ++i)
+                        for (size_t k = 0; k < 8; ++k) {
+                            float s;
+                            dotn_q8k(q + k * nb, ys + i, 1, nb, &s);
+                            ref[tk[i] * stride + k] += tw[i] * s;
+                            mag = std::max(mag, std::fabs((double)tw[i] * s));
+                        }
+                    for (size_t i = 0; i < acc.size(); ++i) worst = std::max(worst, std::fabs((double)acc[i] - ref[i]) / mag);
+                }
+            };
+            if (t == GgmlType::IQ3_S) check(q4.data()); else check((const BlockQ4_K*)w.data());
+        }
+        const bool ok = worst < 1e-5;
+        fails += !ok;
+        printf("rows8 %-5s tile err %.2e  %s\n", t == GgmlType::IQ3_S ? "Q4S" : "Q4_K", worst, ok ? "OK" : "FAIL");
     }
     return fails;
 }

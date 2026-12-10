@@ -760,9 +760,8 @@ struct RowDot {
 
 #ifdef __AVX2__
 template <int N>
-inline void dotn_q4s_q8k_t(const BlockQ4S* x, const BlockQ8K* const* y, size_t nb, float* out) {
+inline void dotn_q8k_acc(const BlockQ4S* x, const BlockQ8K* const* y, size_t nb, __m256* accf) {
     const __m256i m4 = _mm256_set1_epi8(0x0F);
-    __m256 accf[N];
     for (int t = 0; t < N; ++t) accf[t] = _mm256_setzero_ps();
     for (size_t i = 0; i < nb; ++i) {
         __m256i acc[N];
@@ -787,13 +786,11 @@ inline void dotn_q4s_q8k_t(const BlockQ4S* x, const BlockQ8K* const* y, size_t n
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(x[i].d * y[t][i].d), _mm256_cvtepi32_ps(v), accf[t]);
         }
     }
-    for (int t = 0; t < N; ++t) out[t] = hsum_f32x8(accf[t]);
 }
 
 template <int N>
-inline void dotn_q4k_q8k_t(const BlockQ4_K* x, const BlockQ8K* const* y, size_t nb, float* out) {
+inline void dotn_q8k_acc(const BlockQ4_K* x, const BlockQ8K* const* y, size_t nb, __m256* acc) {
     const __m256i m4 = _mm256_set1_epi8(0xF);
-    __m256 acc[N];
     float accm[N];
     for (int t = 0; t < N; ++t) { acc[t] = _mm256_setzero_ps(); accm[t] = 0.f; }
     for (size_t i = 0; i < nb; ++i) {
@@ -826,33 +823,76 @@ inline void dotn_q4k_q8k_t(const BlockQ4_K* x, const BlockQ8K* const* y, size_t 
             accm[t] += dmin * y[t][i].d * (float)summ[t];
         }
     }
-    for (int t = 0; t < N; ++t) out[t] = hsum_f32x8(acc[t]) - accm[t];
+    for (int t = 0; t < N; ++t) acc[t] = _mm256_sub_ps(acc[t], _mm256_setr_ps(accm[t], 0, 0, 0, 0, 0, 0, 0));
+}
+
+template <int N, class X>
+inline void dotn_q8k_t(const X* x, const BlockQ8K* const* y, size_t nb, float* out) {
+    __m256 accf[N];
+    dotn_q8k_acc<N>(x, y, nb, accf);
+    for (int t = 0; t < N; ++t) out[t] = hsum_f32x8(accf[t]);
+}
+
+inline __m256 hsum8_f32x8(const __m256* v, size_t stride) {
+    const __m256 h0 = _mm256_hadd_ps(v[0], v[stride]), h1 = _mm256_hadd_ps(v[2 * stride], v[3 * stride]);
+    const __m256 h2 = _mm256_hadd_ps(v[4 * stride], v[5 * stride]), h3 = _mm256_hadd_ps(v[6 * stride], v[7 * stride]);
+    const __m256 h4 = _mm256_hadd_ps(h0, h1), h5 = _mm256_hadd_ps(h2, h3);
+    return _mm256_add_ps(_mm256_permute2f128_ps(h4, h5, 0x20), _mm256_permute2f128_ps(h4, h5, 0x31));
+}
+
+template <int N, class X>
+inline void dotn_q8k_rows8_t(const X* x, size_t nb, const BlockQ8K* const* y, const uint32_t* tok, const float* w, float* acc, size_t stride) {
+    alignas(32) __m256 part[8][4];
+    for (int k = 0; k < 8; ++k) dotn_q8k_acc<N>(x + (size_t)k * nb, y, nb, part[k]);
+    for (int t = 0; t < N; ++t) {
+        float* a = acc + (size_t)tok[t] * stride;
+        _mm256_storeu_ps(a, _mm256_fmadd_ps(_mm256_set1_ps(w[t]), hsum8_f32x8(&part[0][t], 4), _mm256_loadu_ps(a)));
+    }
 }
 #endif
 
-inline void dotn_q4s_q8k(const BlockQ4S* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
+inline void dotn_q8k(const BlockQ4S* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
 #ifdef __AVX2__
     switch (n) {
-        case 1: dotn_q4s_q8k_t<1>(x, y, nb, out); return;
-        case 2: dotn_q4s_q8k_t<2>(x, y, nb, out); return;
-        case 3: dotn_q4s_q8k_t<3>(x, y, nb, out); return;
-        default: dotn_q4s_q8k_t<4>(x, y, nb, out); return;
+        case 1: dotn_q8k_t<1>(x, y, nb, out); return;
+        case 2: dotn_q8k_t<2>(x, y, nb, out); return;
+        case 3: dotn_q8k_t<3>(x, y, nb, out); return;
+        default: dotn_q8k_t<4>(x, y, nb, out); return;
     }
 #else
     for (int t = 0; t < n; ++t) out[t] = vec_dot_q4s_q8k(x, y[t], nb);
 #endif
 }
 
-inline void dotn_q4k_q8k(const BlockQ4_K* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
+inline void dotn_q8k(const BlockQ4_K* x, const BlockQ8K* const* y, int n, size_t nb, float* out) {
 #ifdef __AVX2__
     switch (n) {
-        case 1: dotn_q4k_q8k_t<1>(x, y, nb, out); return;
-        case 2: dotn_q4k_q8k_t<2>(x, y, nb, out); return;
-        case 3: dotn_q4k_q8k_t<3>(x, y, nb, out); return;
-        default: dotn_q4k_q8k_t<4>(x, y, nb, out); return;
+        case 1: dotn_q8k_t<1>(x, y, nb, out); return;
+        case 2: dotn_q8k_t<2>(x, y, nb, out); return;
+        case 3: dotn_q8k_t<3>(x, y, nb, out); return;
+        default: dotn_q8k_t<4>(x, y, nb, out); return;
     }
 #else
     for (int t = 0; t < n; ++t) out[t] = vec_dot_q8k(GgmlType::Q4_K, (const uint8_t*)x, y[t], nb * 256);
+#endif
+}
+
+template <class X>
+inline void dotn_q8k_rows8(const X* x, size_t nb, const BlockQ8K* const* y, int n, const uint32_t* tok, const float* w, float* acc, size_t stride) {
+#ifdef __AVX2__
+    switch (n) {
+        case 1: dotn_q8k_rows8_t<1>(x, nb, y, tok, w, acc, stride); return;
+        case 2: dotn_q8k_rows8_t<2>(x, nb, y, tok, w, acc, stride); return;
+        case 3: dotn_q8k_rows8_t<3>(x, nb, y, tok, w, acc, stride); return;
+        default: dotn_q8k_rows8_t<4>(x, nb, y, tok, w, acc, stride); return;
+    }
+#else
+    for (int t = 0; t < n; ++t)
+        for (size_t k = 0; k < 8; ++k) {
+            float s;
+            dotn_q8k(x + k * nb, y + t, 1, nb, &s);
+            acc[(size_t)tok[t] * stride + k] += w[t] * s;
+        }
 #endif
 }
 

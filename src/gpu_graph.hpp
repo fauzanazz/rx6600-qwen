@@ -950,12 +950,12 @@ struct GpuGraph {
             const size_t nb = mn[t] / 256;
             const BlockQ4S* q = cpu_q4s.empty() ? nullptr : cpu_q4s[((size_t)l * 256u + (uint32_t)e) * 3u + t].get();
             if (q) {
-                for (size_t i = 0; i < nt; i += 4) dotn_q4s_q8k(q + (size_t)r * nb, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
+                for (size_t i = 0; i < nt; i += 4) dotn_q8k(q + (size_t)r * nb, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
                 return;
             }
             const uint8_t* w = mt[t]->data + (size_t)e * mbytes[t] + (size_t)r * mt[t]->row_bytes();
             if (mt[t]->type == GgmlType::Q4_K) {
-                for (size_t i = 0; i < nt; i += 4) dotn_q4k_q8k((const BlockQ4_K*)w, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
+                for (size_t i = 0; i < nt; i += 4) dotn_q8k((const BlockQ4_K*)w, ys + i, (int)std::min<size_t>(4, nt - i), nb, out + i);
                 return;
             }
             rd.set(mt[t]->type, w, mn[t], nt > 1);
@@ -1008,6 +1008,19 @@ struct GpuGraph {
                 const size_t nt = jb.toks.size();
                 ys.resize(nt); s.resize(nt);
                 for (size_t i = 0; i < nt; ++i) ys[i] = cpu_aq.data() + (aoff[j] + i) * nbI;
+                auto tile = [&](auto* x) {
+                    x += (size_t)r0 * nbI;
+                    for (size_t i = 0; i < nt; i += 4) {
+                        const int n = (int)std::min<size_t>(4, nt - i);
+                        uint32_t tk[4];
+                        float tw[4];
+                        for (int t = 0; t < n; ++t) { tk[t] = jb.toks[i + t].first; tw[t] = jb.toks[i + t].second; }
+                        for (uint32_t g = 0; g < RD; g += 8)
+                            dotn_q8k_rows8(x + (size_t)g * nbI, nbI, ys.data() + i, n, tk, tw, acc.data() + g, RD);
+                    }
+                };
+                if (const BlockQ4S* q = cpu_q4s.empty() ? nullptr : cpu_q4s[((size_t)l * 256u + (uint32_t)jb.e) * 3u + 2u].get()) { tile(q); continue; }
+                if (mt[2]->type == GgmlType::Q4_K) { tile((const BlockQ4_K*)(mt[2]->data + (size_t)jb.e * mbytes[2])); continue; }
                 for (uint32_t r = 0; r < RD; ++r) {
                     row_dots(rd, 2, jb.e, r0 + r, ys.data(), nt, s.data());
                     for (size_t i = 0; i < nt; ++i) acc[(size_t)jb.toks[i].first * RD + r] += jb.toks[i].second * s[i];
