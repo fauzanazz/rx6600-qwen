@@ -1,8 +1,44 @@
-# rx6600-qwen (`qwen35vk`)
+# Qwen3.5-35B-A3B on AMD RX 6600 (8 GB VRAM)
 
-Custom Vulkan compute inference engine in C++20 and GLSL for running **Qwen3.5-35B-A3B** (hybrid Gated DeltaNet + Full Attention + 256-expert MoE) on an **8 GB VRAM AMD RX 6600** (Windows, driven from WSL2 or native Windows).
+**rx6600-qwen** (`qwen35vk`) is a custom Vulkan compute inference engine in C++20 and GLSL. It runs **Qwen3.5-35B-A3B** (hybrid Gated DeltaNet + Full Attention + 256-expert MoE, IQ3_XS GGUF) on an **8 GB AMD Radeon RX 6600** at 47-50 tok/s decode, with up to 256K context and an OpenAI-compatible API. It runs on Windows, natively or driven from WSL2.
 
 For the full pipeline, shader inventory, and VRAM budget layout, see [`docs/architecture.md`](docs/architecture.md).
+
+## Benchmarks
+
+RX 6600 (8 GB, gfx1032), Ryzen 5 5600X (6C/12T), 32 GB RAM, Windows. Model `Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf` (16 GB), server defaults (`--moe-cpu-thr 0.15 --moe-swap 4 --threads 8`).
+
+| Metric | Result |
+| --- | --- |
+| Decode, short context | 47-50 tok/s |
+| Decode at 12K / 23K / 52K context | 42.7 / 43.9 / 40.6 tok/s |
+| Prefill, 11.6K-token prompt | 18.7 s (619 tok/s) |
+| Prefill, 51.6K-token prompt | 80 s (643-647 tok/s) |
+| Max context | 256K tokens (KV cache grows on demand) |
+| VRAM used | ~6.0 GB (6048 MiB limit) |
+| Routed experts in VRAM | 79 of 256 per layer; the CPU computes the rest |
+
+## FAQ
+
+### Can the RX 6600 run Qwen3.5-35B-A3B?
+
+Yes. The 16 GB model does not fit in 8 GB of VRAM, so the engine keeps the dense weights, the shared experts and the most used routed experts in VRAM, and computes the other routed experts on the CPU. The host working set is about 17.4 GiB, so use 32 GB of system RAM.
+
+### How fast is Qwen 3.5 35B A3B on an 8 GB GPU?
+
+47-50 tok/s decode on short prompts, 40-44 tok/s at 12K-52K context, and 620-645 tok/s prefill. See [Benchmarks](#benchmarks).
+
+### Which model file does it use?
+
+`Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf` (GGUF v3). The engine has its own GGUF loader and tokenizer; its token IDs match llama.cpp.
+
+### Does it work with coding agents?
+
+Yes. `--serve` exposes `/v1/chat/completions` with streaming, tool calls and prefix caching; it is used with the `pi` coding agent.
+
+### Does it run on other 8 GB GPUs (RX 6600 XT, RX 6650 XT, RX 7600)?
+
+Not tested. The engine needs only Vulkan, so other 8 GB cards may work with the same `--vram-limit-mb`.
 
 ## Key Features
 
