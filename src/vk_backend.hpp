@@ -137,9 +137,14 @@ struct VkBackend {
     uint32_t batch_fused_idx = 0;
     size_t staging_cursor = 0;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmds[2]{};
+    VkFence fences[2]{};
+    bool in_flight[2]{};
+    uint32_t cur = 0;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkQueryPool query_pool = VK_NULL_HANDLE;
+    static constexpr uint32_t kSlotQueries = 2048;
     std::unordered_map<uint32_t, VkPipeline> pipelines;
     std::unordered_map<uint32_t, VkPipeline> fused_pipelines;
     std::unordered_map<std::string, VkPipeline> op_pipes;
@@ -150,8 +155,8 @@ struct VkBackend {
     VkDeviceSize vram_allocated = 0;
     VkDeviceSize vram_limit_bytes = 6500ULL * 1024 * 1024;
     double total_gpu_ms = 0.0;
-    uint32_t prof_slot = 2;
-    std::vector<VkPipeline> prof_pipes;
+    uint32_t prof_slot[2] = {2, 2};
+    std::vector<VkPipeline> prof_pipes[2];
     std::unordered_map<VkPipeline, double> prof_ms;
     uint64_t prof_batches = 0;
     bool prof_active = (getenv("QWENVK_PROF") != nullptr);
@@ -424,12 +429,14 @@ struct VkBackend {
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
         cbai.commandPool = cmd_pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, &cmd));
+        cbai.commandBufferCount = 2;
+        VK_CHECK(vkAllocateCommandBuffers(device, &cbai, cmds));
 
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        VK_CHECK(vkCreateFence(device, &fci, nullptr, &fence));
+        for (auto& f : fences) VK_CHECK(vkCreateFence(device, &fci, nullptr, &f));
+        cmd = cmds[0];
+        fence = fences[0];
 
         VkQueryPoolCreateInfo qpci{};
         qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -566,6 +573,7 @@ struct VkBackend {
     }
 
     void upload_to_offset(const VkBuf& dst, size_t dst_off, const void* src, size_t bytes) {
+        drain();
         const uint8_t* p = (const uint8_t*)src;
         size_t done = 0;
         while (done < bytes) {
@@ -593,6 +601,7 @@ struct VkBackend {
         }
     }
     void download_from_offset(const VkBuf& src, size_t src_off, void* dst, size_t bytes) {
+        drain();
         uint8_t* p = (uint8_t*)dst;
         size_t done = 0;
         while (done < bytes) {
@@ -619,6 +628,7 @@ struct VkBackend {
 
     void copy_device_buffer(const VkBuf& src, const VkBuf& dst, const std::vector<VkBufferCopy>& regions) {
         if (regions.empty()) return;
+        drain();
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -670,6 +680,7 @@ struct VkBackend {
         writes[2].pBufferInfo = &bi_y;
         vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
 
+        drain();
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo cbi{};
         cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -715,6 +726,7 @@ struct VkBackend {
     static size_t align256(size_t n) { return (n + 255ULL) & ~255ULL; }
 
     void begin_batch() {
+        if (in_flight[cur]) wait_slot(cur);
         batch_dset_idx = 0;
         batch_fused_idx = 0;
         staging_cursor = 0;
@@ -723,10 +735,12 @@ struct VkBackend {
         cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VK_CHECK(vkBeginCommandBuffer(cmd, &cbi));
-        vkCmdResetQueryPool(cmd, query_pool, 0, 4096);
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool, 0);
-        prof_slot = 2;
-        prof_pipes.clear();
+        cmd_barrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        vkCmdResetQueryPool(cmd, query_pool, cur * kSlotQueries, kSlotQueries);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query_pool, cur * kSlotQueries);
+        prof_slot[cur] = 2;
+        prof_pipes[cur].clear();
     }
 
     void cmd_barrier(VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -816,7 +830,7 @@ struct VkBackend {
     }
 
     void submit_batch() {
-        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, cur * kSlotQueries + 1u);
         VK_CHECK(vkEndCommandBuffer(cmd));
         VK_CHECK(vkResetFences(device, 1, &fence));
         VkSubmitInfo si{};
@@ -824,23 +838,42 @@ struct VkBackend {
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+        in_flight[cur] = true;
         total_submits++;
     }
 
-    void wait_batch() {
-        VK_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
+    uint32_t submit_async() {
+        submit_batch();
+        const uint32_t s = cur;
+        cur ^= 1u;
+        cmd = cmds[cur];
+        fence = fences[cur];
+        return s;
+    }
+
+    void wait_batch() { wait_slot(cur); }
+
+    void drain() {
+        for (uint32_t s = 0; s < 2u; ++s) wait_slot(s);
+    }
+
+    void wait_slot(uint32_t s) {
+        if (!in_flight[s]) return;
+        VK_CHECK(vkWaitForFences(device, 1, &fences[s], VK_TRUE, UINT64_MAX));
+        in_flight[s] = false;
+        const uint32_t qb = s * kSlotQueries;
         uint64_t ts[2] = {0, 0};
-        if (vkGetQueryPoolResults(device, query_pool, 0, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        if (vkGetQueryPoolResults(device, query_pool, qb, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
             total_gpu_ms += double(ts[1] - ts[0]) * double(props.limits.timestampPeriod) * 1e-6;
         }
-        if (prof_active && prof_slot > 2u) {
-            uint32_t nq = prof_slot;
+        if (prof_active && prof_slot[s] > 2u) {
+            uint32_t nq = prof_slot[s];
             std::vector<uint64_t> tsq(nq);
-            if (vkGetQueryPoolResults(device, query_pool, 0, nq, nq * sizeof(uint64_t), tsq.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            if (vkGetQueryPoolResults(device, query_pool, qb, nq, nq * sizeof(uint64_t), tsq.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 double period = double(props.limits.timestampPeriod);
-                for (size_t i = 0; i < prof_pipes.size(); ++i) {
+                for (size_t i = 0; i < prof_pipes[s].size(); ++i) {
                     uint32_t sl = 2u + (uint32_t)i * 2u;
-                    prof_ms[prof_pipes[i]] += double(tsq[sl + 1] - tsq[sl]) * period * 1e-6;
+                    prof_ms[prof_pipes[s][i]] += double(tsq[sl + 1] - tsq[sl]) * period * 1e-6;
                 }
             }
             if (++prof_batches % 32u == 0u) {
@@ -910,13 +943,13 @@ struct VkBackend {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
-        if (prof_active && prof_slot + 2 <= 4096u) {
+        if (prof_active && prof_slot[cur] + 2 <= kSlotQueries) {
             cmd_barrier();
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, prof_slot);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, cur * kSlotQueries + prof_slot[cur]);
             vkCmdDispatch(cmd, gx, gy, gz);
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, prof_slot + 1u);
-            prof_pipes.push_back(pipe);
-            prof_slot += 2;
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, cur * kSlotQueries + prof_slot[cur] + 1u);
+            prof_pipes[cur].push_back(pipe);
+            prof_slot[cur] += 2;
         } else {
             vkCmdDispatch(cmd, gx, gy, gz);
         }

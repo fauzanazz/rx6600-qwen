@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -116,6 +118,7 @@ struct GpuLayerGraph {
 struct GpuGraph {
     static constexpr uint32_t PREFILL_B = 1024u;
     static constexpr size_t PIPE_MIN_TOKENS = 64;
+    static constexpr int NLANE = 4;
     bool ready = false;
     bool fast_q4 = false;
     bool lm_q4 = false;
@@ -320,8 +323,8 @@ struct GpuGraph {
             catch (...) { return vk.create_buffer(floats * sizeof(float), usage,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false); }
         };
-        for (int z = 0; z < 2; ++z) {
-            buf_moe_rb[z]  = mk_host((size_t)PREFILL_B * (H + 32u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        for (int z = 0; z < NLANE; ++z) {
+            buf_moe_rb[z]  = mk_host((size_t)PREFILL_B * (H + 32u), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             buf_cpu_add[z] = mk_host((size_t)PREFILL_B * H, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             buf_h_park[z]  = mk_dev((size_t)PREFILL_B * H);
         }
@@ -418,7 +421,7 @@ struct GpuGraph {
         ds_qx_midsh  = vk.alloc_ds3(buf_mid_sh, 0, buf_xq, 0, buf_xq, 0);
         ds_scale_sh      = vk.alloc_ds3(buf_rlogits, 0, buf_mid_sh, 0, buf_mid_sh, 0);
         ds_reduce_routed = vk.alloc_ds3(buf_route, 0, buf_routed_out, 0, buf_h, 0);
-        for (int z = 0; z < 2; ++z) ds_cpu_add[z] = vk.alloc_ds3(buf_cpu_add[z], 0, buf_h, 0, buf_h, 0);
+        for (int z = 0; z < NLANE; ++z) ds_cpu_add[z] = vk.alloc_ds3(buf_cpu_add[z], 0, buf_h, 0, buf_h, 0);
         if (host_sync) {
             ds_hs_pub = vk.alloc_ds4(buf_rlogits, 0, buf_hnorm, 0, buf_hs_out, 0, buf_hs_in, 0);
             ds_hs_add = vk.alloc_ds4(buf_rlogits, 0, buf_h, 0, buf_hs_out, 0, buf_hs_in, 0);
@@ -598,13 +601,14 @@ struct GpuGraph {
     static constexpr uint32_t HS_MAX_ITER = 500000u;
     struct HsPC { uint32_t mode, seq, rec_off, slot_off, N, max_iter; };
     float moe_cpu_thr = 0.15f;
-    VkBuf buf_moe_rb[2], buf_cpu_add[2], buf_h_park[2];
-    VkDescriptorSet ds_cpu_add[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkBuf buf_moe_rb[NLANE], buf_cpu_add[NLANE], buf_h_park[NLANE];
+    VkDescriptorSet ds_cpu_add[NLANE] = {};
     bool host_sync = false, hs_active = false;
     VkBuf buf_hs_out, buf_hs_in;
     VkDescriptorSet ds_hs_pub = VK_NULL_HANDLE, ds_hs_add = VK_NULL_HANDLE;
     struct CpuExpJob { int32_t e; std::vector<std::pair<uint32_t, float>> toks; };
     std::vector<CpuExpJob> cpu_jobs;
+    ThreadPool prefill_pool;
     std::vector<float> cpu_acts;
     std::vector<uint32_t> cpu_toks;
     std::vector<BlockQ8K> cpu_xq, cpu_aq;
@@ -912,7 +916,7 @@ struct GpuGraph {
         if (!cpu_pending) return;
         cpu_pending = false;
         auto t0 = hclk::now();
-        run_cpu_experts(eng, l, B, (const float*)buf_moe_rb[0].mapped, (float*)buf_cpu_add[0].mapped, true);
+        run_cpu_experts(eng, eng.pool, l, B, cpu_jobs, cpu_toks, (const float*)buf_moe_rb[0].mapped, (float*)buf_cpu_add[0].mapped, true);
         hyb_ms_cpu += ms_since(t0);
         t0 = hclk::now();
         vk.wait_batch();
@@ -923,24 +927,25 @@ struct GpuGraph {
         vk.cmd_barrier();
     }
 
-    void run_cpu_experts(Qwen35Engine& eng, uint32_t l, uint32_t B, const float* X, float* dst, bool submit) {
+    void run_cpu_experts(Qwen35Engine& eng, ThreadPool& pool, uint32_t l, uint32_t B, const std::vector<CpuExpJob>& jobs, const std::vector<uint32_t>& toks,
+                         const float* X, float* dst, bool submit) {
         const LayerWeights& lw = eng.layers[l];
         const uint32_t H = eng.cfg.hidden_size, I = eng.cfg.moe_inter;
         const size_t nbH = H / 256, nbI = I / 256;
-        const size_t nj = cpu_jobs.size();
+        const size_t nj = jobs.size();
         std::vector<size_t> aoff(nj + 1, 0);
-        for (size_t j = 0; j < nj; ++j) aoff[j + 1] = aoff[j] + cpu_jobs[j].toks.size();
+        for (size_t j = 0; j < nj; ++j) aoff[j + 1] = aoff[j] + jobs[j].toks.size();
         moe_cpu_exp_toks += aoff[nj];
         cpu_xq.resize((size_t)B * nbH);
         constexpr size_t QT = 16, QA = 64;
         auto par = [&](size_t n, std::function<void(size_t)> f) {
             if (n == 1) { f(0); return; }
-            eng.pool.launch(n, std::move(f));
-            eng.pool.wait();
+            pool.launch(n, std::move(f));
+            pool.wait();
         };
-        par((cpu_toks.size() + QT - 1) / QT, [&](size_t id) {
-            for (size_t i = id * QT, e = std::min(cpu_toks.size(), i + QT); i < e; ++i)
-                quantize_row_q8k(X + (size_t)cpu_toks[i] * H, cpu_xq.data() + (size_t)cpu_toks[i] * nbH, H);
+        par((toks.size() + QT - 1) / QT, [&](size_t id) {
+            for (size_t i = id * QT, e = std::min(toks.size(), i + QT); i < e; ++i)
+                quantize_row_q8k(X + (size_t)toks[i] * H, cpu_xq.data() + (size_t)toks[i] * nbH, H);
         });
         cpu_acts.resize(aoff[nj] * I);
         const TensorInfo* mt[3] = {&lw.gate_exps_cpu, &lw.up_exps_cpu, &lw.down_exps_cpu};
@@ -966,12 +971,12 @@ struct GpuGraph {
         };
         constexpr uint32_t RA = 16, RD = 32;
         const size_t ta = I / RA;
-        eng.pool.launch(nj * ta, [&](size_t id) {
+        pool.launch(nj * ta, [&](size_t id) {
             thread_local RowDot rg, ru;
             thread_local std::vector<const BlockQ8K*> ys;
             thread_local std::vector<float> g, u;
             const size_t j = id / ta;
-            const auto& jb = cpu_jobs[j];
+            const auto& jb = jobs[j];
             const size_t nt = jb.toks.size();
             ys.resize(nt); g.resize(RA * nt); u.resize(RA * nt);
             for (size_t i = 0; i < nt; ++i) ys[i] = cpu_xq.data() + (size_t)jb.toks[i].first * nbH;
@@ -991,20 +996,20 @@ struct GpuGraph {
                 }
         });
         if (submit) eng.vk.submit_batch();
-        eng.pool.wait();
+        pool.wait();
         cpu_aq.resize(aoff[nj] * nbI);
         par((aoff[nj] + QA - 1) / QA, [&](size_t id) {
             for (size_t a = id * QA, e = std::min(aoff[nj], a + QA); a < e; ++a)
                 quantize_row_q8k(cpu_acts.data() + a * I, cpu_aq.data() + a * nbI, I);
         });
-        eng.pool.launch(H / RD, [&](size_t id) {
+        pool.launch(H / RD, [&](size_t id) {
             thread_local RowDot rd;
             thread_local std::vector<const BlockQ8K*> ys;
             thread_local std::vector<float> s, acc;
             const uint32_t r0 = (uint32_t)id * RD;
             acc.assign((size_t)B * RD, 0.0f);
             for (size_t j = 0; j < nj; ++j) {
-                const auto& jb = cpu_jobs[j];
+                const auto& jb = jobs[j];
                 const size_t nt = jb.toks.size();
                 ys.resize(nt); s.resize(nt);
                 for (size_t i = 0; i < nt; ++i) ys[i] = cpu_aq.data() + (aoff[j] + i) * nbI;
@@ -1029,7 +1034,7 @@ struct GpuGraph {
             for (uint32_t bt = 0; bt < B; ++bt) std::memcpy(dst + (size_t)bt * H + r0, acc.data() + (size_t)bt * RD, RD * sizeof(float));
             _mm_sfence();
         });
-        eng.pool.wait();
+        pool.wait();
     }
 
     void hs_host_loop(Qwen35Engine& eng) {
@@ -1059,7 +1064,7 @@ struct GpuGraph {
             hyb_ms_route += ms_since(t0);
             if (cpu_jobs.empty()) continue;
             t0 = hclk::now();
-            run_cpu_experts(eng, l, 1, slot + 32, cpu_res, false);
+            run_cpu_experts(eng, eng.pool, l, 1, cpu_jobs, cpu_toks, slot + 32, cpu_res, false);
             _mm_sfence();
             iflag[0] = l + 1u;
             _mm_sfence();
@@ -1068,6 +1073,7 @@ struct GpuGraph {
     }
 
     void forward_token(Qwen35Engine& eng, int32_t token_id, uint32_t pos, std::vector<float>* out_logits) {
+        eng.vk.drain();
         if (pos >= kv_cap && kv_cap < graph_max_ctx) {
             uint32_t next_cap = std::min(graph_max_ctx, std::max(kv_cap * 2u, pos + 1u));
             grow_kv_cache(eng, next_cap, pos);
@@ -1228,6 +1234,7 @@ struct GpuGraph {
     void forward_batch(Qwen35Engine& eng, const std::vector<int32_t>& toks, uint32_t pos0, std::vector<float>* out_logits) {
         if (toks.empty()) return;
         auto& vk = eng.vk;
+        vk.drain();
         const auto& cfg = eng.cfg;
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.moe_inter;
@@ -1430,8 +1437,7 @@ struct GpuGraph {
             while (next_cap < end_pos && next_cap < graph_max_ctx) next_cap = std::min(graph_max_ctx, next_cap * 2u);
             grow_kv_cache(eng, next_cap, valid_tokens);
         };
-        auto load_embeddings = [&](size_t off) {
-            float* h_ptr = (float*)buf_h.mapped;
+        auto load_embeddings = [&](size_t off, float* h_ptr) {
             for (uint32_t b = 0; b < B; ++b)
                 dequantize_row(eng.token_embd_cpu.type,
                                eng.token_embd_cpu.data + (size_t)toks[off + b] * eng.token_embd_cpu.row_bytes(),
@@ -1452,7 +1458,7 @@ struct GpuGraph {
         ensure_kv(pos0 + (uint32_t)n, pos0);
         const bool pipelined = (moe_cpu_thr < 1.0f || eng.track_exp_freq) && n >= PIPE_MIN_TOKENS;
         size_t nc = (n + PREFILL_B - 1) / PREFILL_B;
-        if (pipelined) nc += nc & 1u;
+        if (pipelined) nc = std::max<size_t>(nc, 2);
         auto chunk_off = [&](size_t c) { return c * n / nc; };
 
         if (!pipelined) {
@@ -1465,7 +1471,7 @@ struct GpuGraph {
                     continue;
                 }
                 ensure_kv(cur_pos + B, cur_pos);
-                load_embeddings(off);
+                load_embeddings(off, (float*)buf_h.mapped);
                 vk.begin_batch();
                 for (uint32_t l = 0; l < cfg.n_layers; ++l) {
                     if (lg[l].skip_layer) continue;
@@ -1482,72 +1488,149 @@ struct GpuGraph {
             return;
         }
 
-        for (size_t c = 0; c < nc; c += 2) {
-            struct Lane { size_t off, len; bool fresh, pending, logits; } ln[2];
-            for (int z = 0; z < 2; ++z) {
-                ln[z].off = chunk_off(c + z);
-                ln[z].len = chunk_off(c + z + 1) - ln[z].off;
-                ln[z].fresh = true;
-                ln[z].pending = false;
-                ln[z].logits = out_logits && ln[z].off + ln[z].len == n;
-            }
-            ensure_kv(pos0 + (uint32_t)(ln[1].off + ln[1].len), pos0 + (uint32_t)ln[0].off);
-            int resident = -1, cpu_z = -1;
-            uint32_t cpu_l = 0;
-            auto run_cpu = [&]() {
-                if (cpu_z < 0) return;
+        struct Lane {
+            size_t off = 0, len = 0, li = 0;
+            uint32_t job_l = 0;
+            bool fresh = true, pending = false, logits = false, busy = false;
+            std::vector<CpuExpJob> jobs;
+            std::vector<uint32_t> toks;
+        };
+        std::vector<uint32_t> lays;
+        for (uint32_t l = 0; l < cfg.n_layers; ++l) if (!lg[l].skip_layer) lays.push_back(l);
+        Lane ln[NLANE];
+        std::mutex mtx;
+        std::condition_variable cv_job, cv_done;
+        std::deque<int> jobq;
+        bool quit = false;
+        std::exception_ptr cpu_err;
+        const uint32_t hc = std::thread::hardware_concurrency();
+        prefill_pool.start(std::max(eng.n_threads, hc > 2u ? hc - 2u : 1u));
+        std::thread cpu_thr([&]() {
+            std::unique_lock<std::mutex> lk(mtx);
+            while (true) {
+                cv_job.wait(lk, [&]() { return quit || !jobq.empty(); });
+                if (quit) return;
+                const int z = jobq.front();
+                jobq.pop_front();
+                lk.unlock();
                 auto t0 = hclk::now();
-                run_cpu_experts(eng, cpu_l, (uint32_t)ln[cpu_z].len, (const float*)buf_moe_rb[cpu_z].mapped,
-                                (float*)buf_cpu_add[cpu_z].mapped, false);
-                hyb_ms_cpu += ms_since(t0);
-                ln[cpu_z].pending = true;
-                cpu_z = -1;
-            };
-            auto bind_lane = [&](int z) {
-                set_chunk(ln[z].off, ln[z].len);
-                if (resident != z && !ln[z].fresh) copy_h(buf_h_park[z], buf_h);
-                resident = z;
-                ln[z].fresh = false;
-                if (!ln[z].pending) return;
-                struct { uint32_t N, mode; } apc{H, 0u};
-                vk.cmd_dispatch(p_add, vk.pipe_layout, ds_cpu_add[z], &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
-                vk.cmd_barrier();
-                ln[z].pending = false;
-            };
-            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-                if (lg[l].skip_layer) continue;
-                for (int z = 0; z < 2; ++z) {
-                    if (ln[z].fresh) {
-                        set_chunk(ln[z].off, ln[z].len);
-                        load_embeddings(ln[z].off);
-                    }
-                    vk.begin_batch();
-                    bind_lane(z);
-                    record_attn(l);
-                    hyb_readback(eng, B, z);
-                    record_moe(l);
-                    copy_h(buf_h, buf_h_park[z]);
-                    vk.submit_batch();
-                    run_cpu();
-                    auto t0 = hclk::now();
-                    vk.wait_batch();
-                    hyb_ms_sync += ms_since(t0);
-                    ++hyb_syncs;
-                    hyb_collect(eng, l, B, z, first_cpu_tok(l, ln[z].logits));
-                    if (!cpu_jobs.empty()) { cpu_z = z; cpu_l = l; }
-                }
+                std::exception_ptr err;
+                try {
+                    run_cpu_experts(eng, prefill_pool, ln[z].job_l, (uint32_t)ln[z].len, ln[z].jobs, ln[z].toks,
+                                    (const float*)buf_moe_rb[z].mapped, (float*)buf_cpu_add[z].mapped, false);
+                } catch (...) { err = std::current_exception(); }
+                const double ms = ms_since(t0);
+                lk.lock();
+                hyb_ms_cpu += ms;
+                if (err && !cpu_err) cpu_err = err;
+                ln[z].busy = false;
+                ln[z].pending = !err;
+                cv_done.notify_all();
             }
-            run_cpu();
-            for (int z = 0; z < 2; ++z) {
-                if (!ln[z].logits) continue;
+        });
+        struct Joiner {
+            std::thread& t; std::mutex& m; std::condition_variable& cv; bool& quit;
+            ~Joiner() { { std::lock_guard<std::mutex> g(m); quit = true; } cv.notify_all(); t.join(); }
+        } joiner{cpu_thr, mtx, cv_job, quit};
+        auto wait_cpu = [&](int z) {
+            auto t0 = hclk::now();
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return !ln[z].busy; });
+            hyb_ms_tail += ms_since(t0);
+            if (cpu_err) std::rethrow_exception(cpu_err);
+        };
+        int resident = -1;
+        auto bind_lane = [&](int z) {
+            set_chunk(ln[z].off, ln[z].len);
+            if (ln[z].fresh) copy_h(buf_moe_rb[z], buf_h);
+            else if (resident != z) copy_h(buf_h_park[z], buf_h);
+            resident = z;
+            ln[z].fresh = false;
+            if (!ln[z].pending) return;
+            struct { uint32_t N, mode; } apc{H, 0u};
+            vk.cmd_dispatch(p_add, vk.pipe_layout, ds_cpu_add[z], &apc, sizeof(apc), (H + 255u) / 256u, B, 1);
+            vk.cmd_barrier();
+            ln[z].pending = false;
+        };
+        struct Step { uint32_t slot; int z; uint32_t l; };
+        std::deque<Step> fly;
+        auto retire = [&]() {
+            const Step st = fly.front();
+            fly.pop_front();
+            Lane& a = ln[st.z];
+            auto t0 = hclk::now();
+            vk.wait_slot(st.slot);
+            hyb_ms_sync += ms_since(t0);
+            ++hyb_syncs;
+            hyb_collect(eng, st.l, (uint32_t)a.len, st.z, first_cpu_tok(st.l, a.logits));
+            if (cpu_jobs.empty()) return;
+            std::swap(a.jobs, cpu_jobs);
+            std::swap(a.toks, cpu_toks);
+            a.job_l = st.l;
+            std::lock_guard<std::mutex> g(mtx);
+            a.busy = true;
+            jobq.push_back(st.z);
+            cv_job.notify_one();
+        };
+        auto settle = [&](int z) {
+            while (std::any_of(fly.begin(), fly.end(), [&](const Step& st) { return st.z == z; })) retire();
+            wait_cpu(z);
+        };
+        std::vector<int> act, idle;
+        for (int z = NLANE - 1; z >= 0; --z) idle.push_back(z);
+        size_t next_c = 0;
+        while (next_c < nc || !act.empty()) {
+            if (next_c < nc && act.size() < (size_t)NLANE) {
+                const int z = idle.back();
+                idle.pop_back();
+                settle(z);
+                Lane& a = ln[z];
+                a.off = chunk_off(next_c);
+                a.len = chunk_off(next_c + 1) - a.off;
+                a.li = 0;
+                a.fresh = true;
+                a.pending = false;
+                a.logits = out_logits && a.off + a.len == n;
+                ++next_c;
+                act.push_back(z);
+            }
+            for (const int z : act) {
+                Lane& a = ln[z];
+                const uint32_t l = lays[a.li];
+                if (fly.size() >= 2u) retire();
+                settle(z);
+                if (a.fresh) {
+                    set_chunk(a.off, a.len);
+                    load_embeddings(a.off, (float*)buf_moe_rb[z].mapped);
+                }
                 vk.begin_batch();
                 bind_lane(z);
-                record_logits();
-                vk.submit_batch();
-                vk.wait_batch();
-                read_logits();
+                record_attn(l);
+                hyb_readback(eng, B, z);
+                record_moe(l);
+                copy_h(buf_h, buf_h_park[z]);
+                fly.push_back({vk.submit_async(), z, l});
+                ++a.li;
+            }
+            for (size_t i = 0; i < act.size();) {
+                const int z = act[i];
+                if (ln[z].li < lays.size()) { ++i; continue; }
+                if (ln[z].logits) {
+                    settle(z);
+                    while (!fly.empty()) retire();
+                    vk.begin_batch();
+                    bind_lane(z);
+                    record_logits();
+                    vk.submit_batch();
+                    vk.wait_batch();
+                    read_logits();
+                }
+                act.erase(act.begin() + (std::ptrdiff_t)i);
+                idle.push_back(z);
             }
         }
+        while (!fly.empty()) retire();
+        for (int z = 0; z < NLANE; ++z) wait_cpu(z);
     }
 };
 
