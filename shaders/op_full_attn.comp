@@ -4,16 +4,6 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_integer_dot_product : require
 
-// Split-K pass 1 of decode full attention.
-// Each workgroup processes positions [y*chunk, min((y+1)*chunk, pos+1)) and writes a
-// partial online-softmax state (m, l, acc[256]) to the partials buffer instead of the
-// final output; op_full_attn_merge merges chunks and applies the gate.
-//
-// Runs q_norm, k_norm, partial RoPE (rdim=64), Q4_64 quantized KV cache,
-// GQA online-softmax attention.
-//
-// Q4_64 KV layout per (layer, k/v, pos, kv_head): 4 blocks of 64 dims * 9 uint32 = 36 uint32 (144 bytes)
-//   Per full_attn layer: K[max_ctx * 2 * 36 uint32] followed by V[max_ctx * 2 * 36 uint32]
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
@@ -25,13 +15,13 @@ layout(std430, binding = 3) writeonly buffer BufPart  { float part[]; };
 layout(push_constant) uniform PC {
     uint pos;
     uint max_ctx;
-    uint k_off;    // float offset of K(512) inside qkv (Q+gate is at 0..8191)
-    uint v_off;    // float offset of V(512) inside qkv
-    uint kv_off;   // uint32 offset of this layer's KV cache inside kv_u32
-    uint norm_off; // float offset of [q_norm(256), k_norm(256)] inside nw
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
     float rms_eps;
     float rope_theta;
-    uint chunk_size; // positions per split-K chunk (y dimension); 0 = single chunk
+    uint chunk_size;
 } pc;
 
 shared float s_q[256];
@@ -48,9 +38,8 @@ shared vec2  s_qd[64];
 shared float s_ss[64];
 
 void write_q4_64(uint dst_u32, uint d, float val) {
-    uint b32 = d >> 5u;      // 0..7
-    uint l   = d & 31u;      // 0..31
-    // Per-32-element max using subgroupMax (safe on wave32; fallback via shared for wave64!)
+    uint b32 = d >> 5u;
+    uint l   = d & 31u;
     s_q[d] = abs(val);
     barrier();
     if (l == 0u) {
@@ -66,13 +55,12 @@ void write_q4_64(uint dst_u32, uint d, float val) {
     s_q[d] = float(qi);
     barrier();
 
-    // 4 blocks of 64: threads 0..3 write scale word, threads 0..31 write packed nibble words
     if (d < 4u) {
         kv_u32[dst_u32 + d * 9u] = packHalf2x16(vec2(s_sc[d * 2u], s_sc[d * 2u + 1u]));
     }
     if (d < 32u) {
-        uint blk64 = d >> 3u;     // 0..3
-        uint w_idx = d & 7u;      // 0..7 (0..3 = first 32, 4..7 = second 32)
+        uint blk64 = d >> 3u;
+        uint w_idx = d & 7u;
         uint src0  = blk64 * 64u + w_idx * 8u;
         uint packed = 0u;
         for (uint k = 0u; k < 8u; ++k) {
@@ -84,14 +72,13 @@ void write_q4_64(uint dst_u32, uint d, float val) {
 
 void main() {
     uint kvh = gl_WorkGroupID.x;
-    uint d   = gl_LocalInvocationID.x;// 0..255 (head_dim)
+    uint d   = gl_LocalInvocationID.x;
 
     float qv[8];
     [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) qv[hh] = qkv[(kvh * 8u + hh) * 512u + d];
     float kv = qkv[pc.k_off + kvh * 256u + d];
     float vv = qkv[pc.v_off + kvh * 256u + d];
 
-    // 2. RMSNorm on Q and K
     uint sg  = gl_SubgroupID;
     uint nsg = gl_NumSubgroups;
     [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
@@ -116,7 +103,6 @@ void main() {
     s_v[d] = vv;
     barrier();
 
-    // 3. Partial NeoX RoPE on first 64 dims (pairs: d and d+32 for d < 32)
     float q_rot[8];
     [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qv4[hh * 64u + (d >> 2u)][d & 3u];
     float k_rot = s_k[d];
@@ -156,7 +142,7 @@ void main() {
     s_qw[d >> 1u][(d & 1u) * 2u + 1u] = qo;
 
     uint k_layer_base = pc.kv_off;
-    uint v_layer_base = pc.kv_off + pc.max_ctx * 72u; // 2 kv_heads * 36 uint32 = 72 uint32/tok
+    uint v_layer_base = pc.kv_off + pc.max_ctx * 72u;
     if (gl_WorkGroupID.y == 0u) {
         write_q4_64(k_layer_base + pc.pos * 72u + kvh * 36u, d, k_rot);
         barrier();

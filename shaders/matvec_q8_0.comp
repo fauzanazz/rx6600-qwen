@@ -21,7 +21,7 @@ uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     if (row >= pc.M) return;
-    uint tid = gl_LocalInvocationID.x; // 0..31 -> contiguous across 32-elem block!
+    uint tid = gl_LocalInvocationID.x;
     uint nb = pc.K >> 5u;
     uint row_base = pc.w_off_bytes + row * nb * 34u;
 

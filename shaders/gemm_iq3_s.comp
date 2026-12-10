@@ -1,7 +1,5 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Tiled 64x64x32 shared-memory GEMM for IQ3_S!
-// Dispatch: (ceil(M/64), ceil(B/64), 1), local_size=(16, 16, 1) -> ~28 VGPRs, 16.7 KiB LDS!
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
@@ -32,8 +30,8 @@ void main() {
     float a20=0.0, a21=0.0, a22=0.0, a23=0.0;
     float a30=0.0, a31=0.0, a32=0.0, a33=0.0;
 
-    uint ml = lid >> 2u;   // 0..63
-    uint l  = lid & 3u;    // 0..3 (each loads 8 weights = 1/4 of a 32-elem subblock!)
+    uint ml = lid >> 2u;
+    uint l  = lid & 3u;
     uint grow = m0 + ml;
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {

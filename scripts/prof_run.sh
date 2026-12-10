@@ -1,5 +1,4 @@
 #!/bin/bash
-# usage: prof_run.sh  -> profiles an ~8K-token prefill of real source code (cache-clean)
 cd /home/mfauz/github/rx6600-qwen
 o2ctl services stop qwen35vk-prof >/dev/null 2>&1; /mnt/c/Windows/System32/taskkill.exe /F /IM qwen35vk.exe >/dev/null 2>&1; sleep 1
 WSLENV=QWENVK_PROF QWENVK_PROF=1 ./build/qwen35vk.exe --model "${QWEN_GGUF:-C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf}" --shaders build --serve --host 127.0.0.1 --port 8086 --gpu-graph --fast-q4 --top-k 8 --ctx 262144 --vram-limit-mb 6048 --threads 10 --no-self-test > /home/mfauz/github/rx6600-qwen/debug/prof_srv.log 2>&1 &

@@ -30,14 +30,14 @@ void get_scale_min_k4(uint j, uint sc_base, out uint d, out uint m) {
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     if (row >= pc.M) return;
-    uint tid = gl_LocalInvocationID.x; // 0..31 -> contiguous across 32-elem sub-block!
+    uint tid = gl_LocalInvocationID.x;
     uint nb = pc.K >> 8u;
     uint row_base = pc.w_off_bytes + row * nb * 176u;
 
     float sum = 0.0;
     for (uint ib = 0u; ib < nb; ++ib) {
         uint bo = row_base + ib * 176u;
-        vec2 dm = unpackHalf2x16(w[bo >> 2u]); // 176 is 4-byte aligned!
+        vec2 dm = unpackHalf2x16(w[bo >> 2u]);
         uint qh_byte = read_u8(bo + 16u + tid);
         uint xblk = ib * 256u;
 

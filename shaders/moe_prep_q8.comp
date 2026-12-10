@@ -1,11 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
-// Per-batch MoE prepass for routed_swiglu_iq3_s_batch (llama.cpp mul_mat_id-style).
-// Dispatch (n_slots + B, 1, 1), 256 threads:
-//   wg <  n_slots: ordered list of route entries (bt*8+k) that hit cache slot wg -> scratch
-//   wg >= n_slots: token bt = wg - n_slots: hnorm row quantized to int8 per 32-k block (+ fp32 scale)
-// Scratch layout (uints): cnt[256] | list[256 * B] | wl[256 * B] (route weight, f32) | xq[B * K/4] | xd[B * K/32]
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufRoute { float rout[]; };
@@ -50,7 +45,6 @@ void main() {
     uint bt = wg - pc.n_slots;
     uint xq_off = 256u + 512u * pc.B;
     uint xd_off = xq_off + pc.B * (pc.K >> 2u);
-    // each thread packs 4 consecutive k; 8 threads = one 32-k block (8-aligned clusters stay in a subgroup)
     for (uint g = lid; g < (pc.K >> 2u); g += 256u) {
         vec4 v = vec4(x[bt * pc.K + g * 4u], x[bt * pc.K + g * 4u + 1u], x[bt * pc.K + g * 4u + 2u], x[bt * pc.K + g * 4u + 3u]);
         vec4 a = abs(v);

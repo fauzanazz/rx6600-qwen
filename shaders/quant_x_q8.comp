@@ -1,11 +1,5 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
-// Quantizes B activation rows X[t * x_stride + k] (k < K) to int8 per 32-k block for gemm_q4_i8.
-// Dispatch (B, 1, 1), 64 threads; each thread packs one 8-group, 4 threads (one cluster) = one block.
-// Output (uint offsets into binding 1):
-//   xq[(t * K/32 + blk) * 8 + g8 * 2 + {0,1}] = int8 x4 of the group's EVEN k (0,2,4,6) / ODD k (1,3,5,7)
-//     (matches the lo/hi nibble split of Q4_64 weights in gemm_q4_i8)
-//   xd[ds_off + 2 * (t * K/32 + blk)] = vec2(scale d, d * sum(q))
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufX { float x[]; };
@@ -16,7 +10,7 @@ layout(push_constant) uniform PC { uint K, x_stride, ds_off; } pc;
 void main() {
     uint t = gl_WorkGroupID.x;
     uint nb = pc.K >> 5u;
-    for (uint g = gl_LocalInvocationID.x; g < (pc.K >> 3u); g += 64u) {   // uniform trip count (K % 256 == 0)
+    for (uint g = gl_LocalInvocationID.x; g < (pc.K >> 3u); g += 64u) {
         uint b = t * pc.x_stride + g * 8u;
         vec4 v0 = vec4(x[b], x[b + 1u], x[b + 2u], x[b + 3u]);
         vec4 v1 = vec4(x[b + 4u], x[b + 5u], x[b + 6u], x[b + 7u]);

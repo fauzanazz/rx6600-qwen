@@ -40,11 +40,10 @@ inline void rms_norm(float* out, const float* x, const float* w, uint32_t n, flo
 struct GpuTensor {
     VkBuf buf;
     GgmlType type = GgmlType::F32;
-    uint32_t M = 0; // out_features (dims[1])
-    uint32_t K = 0; // in_features  (dims[0])
+    uint32_t M = 0;
+    uint32_t K = 0;
 };
 
-// Per-layer GPU LRU cache for routed experts (gate + up + down packed per slot)
 struct ExpertCacheSlot {
     int32_t expert_id = -1;
     uint64_t last_use = 0;
@@ -58,26 +57,22 @@ struct LayerWeights {
     const float* attn_norm = nullptr;
     const float* post_attn_norm = nullptr;
 
-    // Full attention (10 layers)
     GpuTensor attn_q, attn_k, attn_v, attn_output;
     const float* attn_q_norm = nullptr;
     const float* attn_k_norm = nullptr;
 
-    // Linear attention (30 layers)
     GpuTensor attn_qkv, attn_gate, ssm_out;
-    const float* ssm_alpha = nullptr; // (2048, 32) F32
-    const float* ssm_beta  = nullptr; // (2048, 32) F32
-    const float* ssm_conv1d = nullptr; // (4, 8192) F32
-    const float* ssm_a = nullptr;     // (32,) F32
-    const float* ssm_dt_bias = nullptr; // (32,) F32
-    const float* ssm_norm = nullptr;  // (128,) F32
+    const float* ssm_alpha = nullptr;
+    const float* ssm_beta  = nullptr;
+    const float* ssm_conv1d = nullptr;
+    const float* ssm_a = nullptr;
+    const float* ssm_dt_bias = nullptr;
+    const float* ssm_norm = nullptr;
 
-    // MoE (all 40 layers)
-    const float* ffn_gate_inp = nullptr;       // (2048, 256) F32
-    const float* ffn_gate_inp_shexp = nullptr; // (2048,) F32
+    const float* ffn_gate_inp = nullptr;
+    const float* ffn_gate_inp_shexp = nullptr;
     GpuTensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
 
-    // Cold routed experts in mmap'd GGUF (3D tensors: [in, out, 256])
     TensorInfo gate_exps_cpu;
     TensorInfo up_exps_cpu;
     TensorInfo down_exps_cpu;
@@ -85,7 +80,6 @@ struct LayerWeights {
     size_t up_exp_bytes = 0;
     size_t down_exp_bytes = 0;
 
-    // GPU LRU cache buffer for hot routed experts of this layer
     VkBuf exp_cache_buf;
     uint32_t cache_slots = 0;
     std::vector<ExpertCacheSlot> slots;
@@ -93,19 +87,13 @@ struct LayerWeights {
 };
 
 struct LayerState {
-    // Full-attn KV cache: [max_ctx, n_kv_heads * head_dim]
     std::vector<float> k_cache;
     std::vector<float> v_cache;
 
-    // Linear-attn state: conv_state [conv_k - 1, 8192] + recurrent state S [32, 128, 128] FP32
     std::vector<float> conv_state;
     std::vector<float> ssm_state;
 };
 
-// Workers spin for up to kSpin after a job before they sleep: hybrid MoE decode launches two short
-// jobs per layer, and a condition-variable wake-up per launch cost more than the job itself.
-// wait() returns once every task is done; a worker that checked in late is waited for by the
-// next launch() before fn is replaced. Single caller: launch() then wait().
 struct ThreadPool {
     static constexpr auto kSpin = std::chrono::milliseconds(3);
     std::vector<std::thread> workers;
@@ -114,7 +102,7 @@ struct ThreadPool {
     std::function<void(size_t)> fn;
     size_t count = 0;
     std::atomic<size_t> next{0}, done{0};
-    std::atomic<size_t> remaining{0};  // workers that have not finished the current generation
+    std::atomic<size_t> remaining{0};
     std::atomic<uint64_t> gen{0};
     std::atomic<int> sleepers{0};
     std::atomic<bool> stop{false};
@@ -154,11 +142,11 @@ struct ThreadPool {
         next.store(0);
         done.store(0);
         remaining.store(workers.size());
-        gen.fetch_add(1);  // publishes fn/count to workers
+        gen.fetch_add(1);
         if (sleepers.load() > 0) { std::lock_guard<std::mutex> lk(mtx); cv_work.notify_all(); }
     }
     void wait() {
-        run_tasks();  // the caller works too instead of idling
+        run_tasks();
         while (done.load() != count) _mm_pause();
     }
     ~ThreadPool() {
@@ -184,12 +172,11 @@ struct Qwen35Engine {
     std::vector<LayerWeights> layers;
     std::vector<LayerState> states;
 
-    // Quality/speed knobs & stats
-    uint32_t active_top_k = 0; // 0 = model default (8), 1..8 = pruned top-K
+    uint32_t active_top_k = 0;
     bool gpu_only_experts = false;
     bool skip_cpu_state = false;
     bool track_exp_freq = false;
-    std::vector<float> exp_freq; // [n_layers * n_experts] accumulated router prob mass
+    std::vector<float> exp_freq;
     uint64_t reserve_vram_mb = 128;
     std::function<void(int32_t, uint32_t, std::vector<float>*)> custom_forward;
     std::function<void(const std::vector<int32_t>&, uint32_t, std::vector<float>*)> custom_prefill;
@@ -216,7 +203,6 @@ struct Qwen35Engine {
 
         vk.init(shader_dir, vram_limit_mb);
 
-        // Verify RMSNorm convention from output_norm.weight mean
         token_embd_cpu = gguf.req("token_embd.weight");
         output_norm = (const float*)gguf.req("output_norm.weight").data;
         double norm_mean = 0.0;
@@ -226,7 +212,6 @@ struct Qwen35Engine {
         printf("[ENGINE] output_norm mean=%.4f -> zero_centered=%s\n",
                norm_mean, norm_zero_centered ? "true (1+w)" : "false (w)");
 
-        // Upload output.weight (lm_head) to GPU
         output_weight = upload_tensor("output.weight");
 
         layers.resize(cfg.n_layers);
@@ -288,7 +273,6 @@ struct Qwen35Engine {
             lw.down_exp_bytes = lw.down_exps_cpu.row_bytes() * lw.down_exps_cpu.dims[1];
         }
 
-        // Allocate remaining VRAM budget to per-layer GPU LRU expert cache
         size_t slot_bytes = 0;
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             slot_bytes = std::max(slot_bytes, align16(layers[l].gate_exp_bytes) + align16(layers[l].up_exp_bytes) + align16(layers[l].down_exp_bytes));
@@ -334,7 +318,6 @@ struct Qwen35Engine {
         }
     }
 
-    // Verify every GPU shader matches CPU reference on real model tensors
     bool run_gpu_self_test() {
         printf("[SELF-TEST] Verifying GPU shaders vs CPU reference across all quantized types...\n");
         std::vector<float> x(4096);
@@ -395,18 +378,15 @@ struct Qwen35Engine {
             forward_token(toks[i], pos0 + (uint32_t)i, need ? out_logits : nullptr);
         }
     }
-    // Run 1 token through all 40 layers, optionally computing final logits
     void forward_token(int32_t token_id, uint32_t pos, std::vector<float>* out_logits) {
         if (custom_forward) { custom_forward(token_id, pos, out_logits); return; }
         const uint32_t H = cfg.hidden_size;
         std::vector<float> h(H), h_norm(H), attn_out(H), moe_out(H);
 
-        // 1. Embedding lookup (dequantize 1 row from mmap'd token_embd)
         dequantize_row(token_embd_cpu.type,
                        token_embd_cpu.data + (size_t)token_id * token_embd_cpu.row_bytes(),
                        h.data(), H);
 
-        // 2. 40 decoder layers
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             auto& lw = layers[l];
             auto& st = states[l];
@@ -430,7 +410,6 @@ struct Qwen35Engine {
             for (uint32_t i = 0; i < H; ++i) h[i] += moe_out[i];
         }
 
-        // 3. Final norm + lm_head (GPU Q6_K matvec)
         if (out_logits) {
             rms_norm(h_norm.data(), h.data(), output_norm, H, cfg.rms_eps, norm_zero_centered);
             out_logits->resize(cfg.vocab_size);
@@ -475,7 +454,6 @@ private:
         std::vector<float> k_cur(k_m), v_cur(v_m);
         std::memcpy(k_cur.data(), (const uint8_t*)vk.buf_y.mapped + k_off, k_m * sizeof(float));
         std::memcpy(v_cur.data(), (const uint8_t*)vk.buf_y.mapped + v_off, v_m * sizeof(float));
-        // Split interleaved [Q(hd), gate(hd)] per head + q_norm + partial RoPE
         std::vector<float> q(n_heads * hd), gate(n_heads * hd);
         for (uint32_t h = 0; h < n_heads; ++h) {
             const float* src = q_all + h * hd * 2;
@@ -488,7 +466,6 @@ private:
             apply_partial_rope(k_cur.data() + h * hd, pos, rdim, cfg.rope_theta);
         }
 
-        // Store K, V in cache
         uint32_t p = pos % max_ctx;
         std::memcpy(st.k_cache.data() + (size_t)p * n_kv * hd, k_cur.data(), n_kv * hd * sizeof(float));
         std::memcpy(st.v_cache.data() + (size_t)p * n_kv * hd, v_cur.data(), n_kv * hd * sizeof(float));
@@ -520,7 +497,6 @@ private:
                 const float* vt = st.v_cache.data() + ((size_t)t * n_kv + kvh) * hd;
                 for (uint32_t d = 0; d < hd; ++d) oh[d] += w * vt[d];
             }
-            // Output gate: attn_output * sigmoid(gate)
             const float* gh = gate.data() + h * hd;
             for (uint32_t d = 0; d < hd; ++d) oh[d] *= sigmoid(gh[d]);
         }
@@ -542,14 +518,14 @@ private:
 
     void run_linear_attention(const LayerWeights& lw, LayerState& st, const float* x, float* out) {
         const uint32_t H = cfg.hidden_size;
-        const uint32_t nk = cfg.ssm_group_count;     // 16
-        const uint32_t nv = cfg.ssm_time_step_rank;  // 32
-        const uint32_t dk = cfg.ssm_state_size;      // 128
-        const uint32_t dv = cfg.ssm_state_size;      // 128
-        const uint32_t kdim = nk * dk;               // 2048
-        const uint32_t vdim = nv * dv;               // 4096
-        const uint32_t cdim = 2 * kdim + vdim;       // 8192
-        const uint32_t ck = cfg.ssm_conv_kernel;     // 4
+        const uint32_t nk = cfg.ssm_group_count;
+        const uint32_t nv = cfg.ssm_time_step_rank;
+        const uint32_t dk = cfg.ssm_state_size;
+        const uint32_t dv = cfg.ssm_state_size;
+        const uint32_t kdim = nk * dk;
+        const uint32_t vdim = nv * dv;
+        const uint32_t cdim = 2 * kdim + vdim;
+        const uint32_t ck = cfg.ssm_conv_kernel;
 
         const size_t qkv_off = 0;
         const size_t z_off   = VkBackend::align256(cdim * sizeof(float));
@@ -559,7 +535,6 @@ private:
         vk.cmd_matvec(lw.attn_gate.type, lw.attn_gate.buf, 0, vk.buf_x, 0, vk.buf_y, z_off,   vdim, H);
         vk.submit_batch();
 
-        // Overlap tiny alpha & beta (32 x 2048 F32) on CPU while GPU runs attn_qkv + attn_gate
         float alpha[32], beta_raw[32];
         for (uint32_t i = 0; i < nv; ++i) {
             alpha[i]    = vec_dot(GgmlType::F32, (const uint8_t*)(lw.ssm_alpha + (size_t)i * H), x, H);
@@ -568,10 +543,8 @@ private:
         vk.wait_batch();
         const float* qkv = (const float*)((const uint8_t*)vk.buf_y.mapped + qkv_off);
         const float* z   = (const float*)((const uint8_t*)vk.buf_y.mapped + z_off);
-        // Causal depthwise conv1d (kernel=4, state holds last 3 tokens) + SiLU
-        // GGML ssm_conv1d.weight shape is (4, 8192): row c has 4 weights [w0, w1, w2, w3]
         std::vector<float> conv_out(cdim);
-        const uint32_t slen = ck - 1; // 3
+        const uint32_t slen = ck - 1;
         for (uint32_t c = 0; c < cdim; ++c) {
             const float* w = lw.ssm_conv1d + (size_t)c * ck;
             float acc = 0.0f;
@@ -579,7 +552,6 @@ private:
             acc += w[slen] * qkv[c];
             conv_out[c] = silu(acc);
         }
-        // Shift conv state left by 1 and append current qkv
         for (uint32_t k = 0; k + 1 < slen; ++k) {
             std::memcpy(st.conv_state.data() + (size_t)k * cdim,
                         st.conv_state.data() + (size_t)(k + 1) * cdim, cdim * sizeof(float));
@@ -590,7 +562,6 @@ private:
         const float* K = conv_out.data() + kdim;
         const float* V = conv_out.data() + 2 * kdim;
 
-        // L2-normalize Q and K per head (eps=1e-6), scale Q by 1/sqrt(128)
         std::vector<float> qn(kdim), kn(kdim);
         float q_scale = 1.0f / std::sqrt((float)dk);
         for (uint32_t h = 0; h < nk; ++h) {
@@ -607,7 +578,6 @@ private:
             }
         }
 
-        // Gated Delta Rule recurrence in FP32 across 32 V-heads in parallel across thread pool
         std::vector<float> core_out(vdim, 0.0f);
         pool.launch(nv, [&](size_t vh_idx) {
             uint32_t vh = (uint32_t)vh_idx;
@@ -646,7 +616,6 @@ private:
                 }
             }
 
-            // Qwen3_5MoeRMSNormGated: weight * rmsnorm(oh) * silu(z[vh])
             float ss = 0.f;
             for (uint32_t j = 0; j < dv; ++j) ss += oh[j] * oh[j];
             float inv = 1.0f / std::sqrt(ss / (float)dv + cfg.rms_eps);
@@ -660,7 +629,6 @@ private:
         vk.matvec(lw.ssm_out.type, lw.ssm_out.buf, 0, core_out.data(), out, H, vdim);
     }
 
-    // Parallel CPU AVX2 matvec for a single cold expert
     void cpu_expert_ffn(const LayerWeights& lw, int32_t e, const float* x, float* out, float weight) {
         const uint32_t H = cfg.hidden_size;
         const uint32_t I = cfg.moe_inter;
@@ -683,7 +651,6 @@ private:
     }
 
     uint32_t promote_expert_to_gpu(LayerWeights& lw, int32_t e) {
-        // Find empty or LRU slot
         uint32_t best = 0;
         uint64_t best_ts = UINT64_MAX;
         for (uint32_t s = 0; s < lw.cache_slots; ++s) {
@@ -708,7 +675,6 @@ private:
         const uint32_t I = cfg.moe_inter;
         std::fill(out, out + H, 0.0f);
 
-        // 1. Router: softmax(ffn_gate_inp * x) -> top-8 normalized
         float rlogits[256];
         float max_l = -1e30f;
         for (uint32_t e = 0; e < cfg.n_experts; ++e) {
@@ -744,7 +710,6 @@ private:
             for (uint32_t k = 0; k < K_use; ++k)
                 if (topk[k].second >= 0) exp_freq[(size_t)layer_idx * cfg.n_experts + (uint32_t)topk[k].second] += topk[k].first;
         }
-        // 2. Partition active experts into GPU cache hits vs CPU cold experts
         std::vector<std::pair<uint32_t, float>> gpu_hits;
         std::vector<std::pair<int32_t, float>> cpu_misses;
         for (uint32_t k = 0; k < K_use; ++k) {
@@ -761,11 +726,6 @@ private:
             }
         }
 
-        // 3. Record ALL GPU MoE ops into ONE command buffer:
-        //    Wave 1 (parallel): shared fused_swiglu + all GPU-cached routed fused_swiglu -> buf_mid
-        //    1 GPU barrier
-        //    Wave 2 (parallel): shared down_proj + all GPU-cached routed down_proj -> buf_y
-        //    + optional 1-expert async promotion copy (zero extra submits!)
         float sh_scale = sigmoid(vec_dot(GgmlType::F32, (const uint8_t*)lw.ffn_gate_inp_shexp, x, H));
         std::memcpy(vk.buf_x.mapped, x, H * sizeof(float));
         const size_t mid_stride = VkBackend::align256(I * sizeof(float));
@@ -803,7 +763,6 @@ private:
                               vk.buf_y, (gi + 1) * y_stride, H, I, gpu_hits[gi].second, false);
             }
         }
-        // Piggyback lazy cache fill (1 expert/layer) into the SAME command buffer (0 extra submits!)
         if (lw.cache_slots > 0 && !cpu_misses.empty() && lw.exp_to_slot.size() < lw.cache_slots) {
             int32_t pe = cpu_misses[0].first;
             uint32_t best = 0;
@@ -821,7 +780,6 @@ private:
         }
         vk.submit_batch();
 
-        // 4. Simultaneously run CPU cold experts with fine-grained parallelism across ALL threads!
         auto t_cpu0 = std::chrono::steady_clock::now();
         std::vector<float> cpu_out(H, 0.0f);
         if (!cpu_misses.empty()) {
@@ -831,7 +789,6 @@ private:
             const size_t drb = lw.down_exps_cpu.row_bytes();
             std::vector<float> acts(nm * I);
 
-            // Phase A: split gate+up+SiLU into 128-row tiles across all threads (nm*4 tasks)
             const uint32_t tile = 128;
             const size_t n_tiles = (I + tile - 1) / tile;
             pool.launch(nm * n_tiles, [&](size_t task_id) {
@@ -850,7 +807,6 @@ private:
             });
             pool.wait();
 
-            // Phase B: split 2048 down rows across all threads (zero merge overhead!)
             const size_t chunks = std::max<size_t>(1, n_threads);
             const uint32_t rpt = (H + (uint32_t)chunks - 1) / (uint32_t)chunks;
             pool.launch(chunks, [&](size_t tid) {
@@ -870,7 +826,6 @@ private:
         }
         cpu_expert_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cpu0).count();
 
-        // 5. Wait for single batched GPU MoE submit & sum GPU + CPU outputs
         vk.wait_batch();
         const size_t n_gpu_vecs = 1 + gpu_hits.size();
         for (uint32_t i = 0; i < H; ++i) out[i] = cpu_out[i];
@@ -881,4 +836,4 @@ private:
     }
 };
 
-} // namespace q35
+}

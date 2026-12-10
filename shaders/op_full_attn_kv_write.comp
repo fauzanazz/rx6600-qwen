@@ -1,6 +1,5 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// Pass 0 of batched full attention: Dispatch (2, B, 1) -> writes Q4_64 K & V for all B tokens in parallel!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
@@ -59,8 +58,8 @@ void write_q4_64(uint dst_u32, uint d, float val) {
 }
 
 void main() {
-    uint kvh = gl_WorkGroupID.x; // 0..1
-    uint bt  = gl_WorkGroupID.y; // 0..B-1
+    uint kvh = gl_WorkGroupID.x;
+    uint bt  = gl_WorkGroupID.y;
     uint d   = gl_LocalInvocationID.x;
     uint pos = pc.pos0 + bt;
     uint base = bt * 16384u;

@@ -1,6 +1,4 @@
 #version 460
-// Tiled 64x64x32 shared-memory GEMM for Q4_K!
-// Dispatch: (ceil(M/64), ceil(B/64), 1), local_size=(16, 16, 1)
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
@@ -38,16 +36,16 @@ void main() {
     float a20=0.0, a21=0.0, a22=0.0, a23=0.0;
     float a30=0.0, a31=0.0, a32=0.0, a33=0.0;
 
-    uint ml = lid >> 2u;   // 0..63
-    uint l  = lid & 3u;    // 0..3 (8 elements per thread)
+    uint ml = lid >> 2u;
+    uint l  = lid & 3u;
     uint grow = m0 + ml;
 
     for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
         if (grow < pc.M) {
             uint ib  = k0 >> 8u;
-            uint sub = (k0 >> 5u) & 7u; // 0..7
-            uint c   = sub >> 1u;       // 0..3
-            uint hi  = sub & 1u;        // 0 = low nibble, 1 = high nibble
+            uint sub = (k0 >> 5u) & 7u;
+            uint c   = sub >> 1u;
+            uint hi  = sub & 1u;
             uint bo  = pc.w_off_bytes + (grow * nb + ib) * 144u;
             vec2 dm  = unpackHalf2x16(w[bo >> 2u]);
             uint sc, mn;

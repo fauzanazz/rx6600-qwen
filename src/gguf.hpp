@@ -81,9 +81,9 @@ inline const char* ggml_type_name(GgmlType t) {
 struct TensorInfo {
     std::string name;
     uint32_t n_dims = 0;
-    uint64_t dims[4] = {1, 1, 1, 1}; // GGML order: dims[0] = inner (cols / in_features), dims[1] = rows (out_features)
+    uint64_t dims[4] = {1, 1, 1, 1};
     GgmlType type = GgmlType::F32;
-    uint64_t offset = 0; // relative to data_offset
+    uint64_t offset = 0;
     const uint8_t* data = nullptr;
 
     size_t row_bytes() const {
@@ -129,8 +129,8 @@ struct GgufFile {
     std::vector<std::string> vocab;
     std::unordered_map<std::string, int32_t> token_to_id;
     std::unordered_map<std::string, uint32_t> bpe_ranks;
-    std::vector<int32_t> token_types; // GGUF tokenizer.ggml.token_type (3 = control, 4 = user-defined)
-    std::vector<std::pair<std::string, int32_t>> special_tokens; // control + user-defined, longest first
+    std::vector<int32_t> token_types;
+    std::vector<std::pair<std::string, int32_t>> special_tokens;
 
 #ifdef _WIN32
     HANDLE hFile = INVALID_HANDLE_VALUE;
@@ -187,11 +187,6 @@ struct GgufFile {
         return kUcRuns[lo].flags;
     }
 
-    // Byte-level BPE with the qwen35 pre-tokenizer, matching llama.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, parse_special=true):
-    // 1. control / user-defined tokens (<|im_start|>, <think>, <tool_call>, ...) are matched in the raw text first;
-    // 2. the rest is split by the tokenizer.json regex
-    //    (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-    // 3. each chunk is BPE-merged by merge rank.
     std::vector<int32_t> encode(const std::string& text) const {
         std::vector<int32_t> ids;
         ids.reserve(text.size() / 3 + 16);
@@ -211,7 +206,6 @@ struct GgufFile {
     }
 
     void encode_plain(const std::string& text, size_t b0, size_t b1, std::vector<int32_t>& ids) const {
-        // GPT-2 byte->unicode map (same as HuggingFace/Qwen)
         static std::string byte_enc[256];
         static bool init = false;
         if (!init) {
@@ -234,7 +228,6 @@ struct GgufFile {
         }
         if (b0 >= b1) return;
 
-        // UTF-8 -> code points (+ byte offsets); an invalid byte becomes its own code point with no category
         std::vector<uint32_t> cps;
         std::vector<uint32_t> off;
         std::vector<uint8_t> fl;
@@ -281,7 +274,7 @@ struct GgufFile {
                 j = i + 1;
                 while (j < n && punct(j)) ++j;
                 while (j < n && nl(j)) ++j;
-            } else { // whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+            } else {
                 size_t r = i;
                 while (r < n && (fl[r] & S)) ++r;
                 size_t last_nl = SIZE_MAX;
@@ -295,7 +288,6 @@ struct GgufFile {
             for (size_t k = off[i]; k < off[j]; ++k) word.push_back(byte_enc[(unsigned char)text[k]]);
             i = j;
 
-            // shortcut: O(len^2) merge loop per chunk; fine for words, slow for 10K+ char runs of spaces/punctuation — use a heap if that shows up.
             while (word.size() > 1) {
                 uint32_t best_rank = UINT32_MAX;
                 size_t best_idx = SIZE_MAX;
@@ -490,4 +482,4 @@ private:
     }
 };
 
-} // namespace q35
+}

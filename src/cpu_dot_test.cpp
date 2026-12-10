@@ -1,5 +1,3 @@
-// Checks the int8 CPU expert dots (vec_dot_q8k, RowDot, IQ3_S -> Q4S) against a float reference on random rows.
-// Build + run on WSL/Linux: tools/vktools/zig/zig c++ -std=c++20 -O2 -mavx2 -mfma -mf16c -Isrc src/cpu_dot_test.cpp -o build/cpu_dot_test && build/cpu_dot_test
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -18,7 +16,7 @@ int main() {
         for (int trial = 0; trial < 200; ++trial) {
             std::vector<uint8_t> w(nb * bb);
             for (auto& b : w) b = (uint8_t)rng();
-            for (size_t i = 0; i < nb; ++i) {  // valid fp16 d (and dmin)
+            for (size_t i = 0; i < nb; ++i) {
                 uint16_t d = fp16(), dm = fp16();
                 std::memcpy(&w[i * bb], &d, 2);
                 if (t == GgmlType::Q4_K) std::memcpy(&w[i * bb + 2], &dm, 2);
@@ -43,10 +41,10 @@ int main() {
                 }
             double got = vec_dot_q8k(t, w.data(), y.data(), n);
             RowDot rd;
-            rd.set(t, w.data(), n, true);  // unpacked row (IQ3_S) or in-place dot
+            rd.set(t, w.data(), n, true);
             double got2 = rd.dot(y.data());
             double got3 = got, got4 = got;
-            if (t == GgmlType::IQ3_S) {  // lossless re-encoding: same exact int8 math, in place and unpacked
+            if (t == GgmlType::IQ3_S) {
                 std::vector<BlockQ4S> q4(nb);
                 transcode_iq3s_q4s((const BlockIQ3_S*)w.data(), q4.data(), nb);
                 got3 = vec_dot_q4s_q8k(q4.data(), y.data(), nb);
@@ -54,8 +52,8 @@ int main() {
                 got4 = rd.dot(y.data());
             }
             worst_int = std::max({worst_int, std::fabs(got - ref_q) / mag, std::fabs(got2 - ref_q) / mag,
-                                  std::fabs(got3 - ref_q) / mag, std::fabs(got4 - ref_q) / mag});  // kernel vs exact int8 math
-            worst_q = std::max(worst_q, std::fabs(got - ref) / mag);        // incl. activation quantization
+                                  std::fabs(got3 - ref_q) / mag, std::fabs(got4 - ref_q) / mag});
+            worst_q = std::max(worst_q, std::fabs(got - ref) / mag);
         }
         bool ok = worst_int < 1e-5 && worst_q < 1e-2;
         fails += !ok;

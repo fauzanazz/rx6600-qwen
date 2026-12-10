@@ -7,7 +7,7 @@ layout(std430, binding = 2) readonly buffer BufDummy { float d[]; };
 
 layout(push_constant) uniform PC {
     uint N;
-    uint mode; // 0: b[i] += a[i]; 1: b[i] = a[i]; 2: b[i] *= sigmoid(a[256])
+    uint mode;
 } pc;
 
 void main() {

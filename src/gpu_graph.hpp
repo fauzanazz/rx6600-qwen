@@ -29,7 +29,6 @@ inline uint16_t f32_to_f16(float f) {
 #endif
 }
 
-// Quantize a [M x K] row-major tensor (from GGUF) into 36-byte/64-weight Q4_64 (9 uint32 per 64 weights)
 inline std::vector<uint32_t> quantize_tensor_q4_fast(const TensorInfo& ti, ThreadPool& pool) {
     uint32_t K = (uint32_t)ti.dims[0];
     uint32_t M = (uint32_t)ti.dims[1];
@@ -80,26 +79,21 @@ struct GpuLayerGraph {
     bool skip_layer = false;
     uint32_t attn_norm_off = 0;
     uint32_t post_norm_off = 0;
-    // Linear attn offsets
     uint32_t conv_w_off = 0;
     uint32_t conv_st_off = 0;
     uint32_t ssm_st_off = 0;
     uint32_t ssm_par_off = 0;
     uint32_t ssm_ab_w_off = 0;
-    // Full attn offsets
     uint32_t qk_norm_off = 0;
     uint32_t kv_cache_off = 0;
-    // MoE offsets
     uint32_t router_w_off = 0;
     uint32_t exp_map_off = 0;
     uint32_t slot_stride = 0;
     uint32_t up_rel_off = 0;
     uint32_t down_rel_off = 0;
 
-    // Optional Q4_64 fast-quantized dense overrides
     bool qkv_q4 = false, ssm_out_q4 = false, attn_q_q4 = false;
 
-    // Pre-allocated descriptor sets
     VkDescriptorSet ds_attn_qkv = VK_NULL_HANDLE;
     VkDescriptorSet ds_attn_gate = VK_NULL_HANDLE;
     VkDescriptorSet ds_ssm_ab = VK_NULL_HANDLE;
@@ -109,13 +103,12 @@ struct GpuLayerGraph {
     VkDescriptorSet ds_attn_v = VK_NULL_HANDLE;
     VkDescriptorSet ds_attn_out = VK_NULL_HANDLE;
     VkDescriptorSet ds_shexp_swiglu = VK_NULL_HANDLE;
-    // int8 batch GEMM sets (binding 1 = buf_xq); VK_NULL_HANDLE = tensor type has no int8 kernel
     VkDescriptorSet ds_attn_q_i8 = VK_NULL_HANDLE, ds_attn_qkv_i8 = VK_NULL_HANDLE, ds_ssm_out_i8 = VK_NULL_HANDLE;
     VkDescriptorSet ds_attn_k_i8 = VK_NULL_HANDLE, ds_attn_v_i8 = VK_NULL_HANDLE, ds_attn_out_i8 = VK_NULL_HANDLE;
     VkDescriptorSet ds_attn_gate_i8 = VK_NULL_HANDLE, ds_shexp_swiglu_i8 = VK_NULL_HANDLE, ds_shexp_down_i8 = VK_NULL_HANDLE;
     VkDescriptorSet ds_shexp_down = VK_NULL_HANDLE;
     VkDescriptorSet ds_routed_swiglu = VK_NULL_HANDLE;
-    VkDescriptorSet ds_routed_swiglu_b = VK_NULL_HANDLE;   // batch: (cache, moe scratch, hnorm, mid_exp)
+    VkDescriptorSet ds_routed_swiglu_b = VK_NULL_HANDLE;
     VkDescriptorSet ds_routed_down = VK_NULL_HANDLE;
     VkDescriptorSet ds_routed_down_b = VK_NULL_HANDLE;
 };
@@ -133,7 +126,6 @@ struct GpuGraph {
     bool calibrated_cache = false;
     std::vector<int32_t> exp_map_host;
     std::vector<std::vector<int32_t>> layer_slot_exps;
-    // Packed parameter buffers
     VkBuf buf_norms;
     VkBuf buf_conv_w;
     VkBuf buf_ssm_par;
@@ -141,12 +133,10 @@ struct GpuGraph {
     VkBuf buf_router_w;
     VkBuf buf_exp_map;
 
-    // GPU State buffers
     VkBuf buf_conv_st;
     VkBuf buf_ssm_st;
     VkBuf buf_kv_cache;
 
-    // Activation scratch buffers
     VkBuf buf_h;
     VkBuf buf_hnorm;
     VkBuf buf_qkv;
@@ -156,12 +146,11 @@ struct GpuGraph {
     VkBuf buf_route;
     VkBuf buf_mid_sh;
     VkBuf buf_mid_exp;
-    VkBuf buf_moe;   // moe scratch: cnt[256] | list[256*B] | wl[256*B] | xq[B*H/4] | xd[B*H/32] | aq[8B*I/4] | ad[8B*I/32] | as[8B*I/32]
+    VkBuf buf_moe;
     VkBuf buf_routed_out;
     VkBuf buf_attn_part;
     uint32_t out_norm_off = 0;
 
-    // Shared descriptor sets
     VkDescriptorSet ds_rmsnorm = VK_NULL_HANDLE;
     VkDescriptorSet ds_conv1d = VK_NULL_HANDLE;
     VkDescriptorSet ds_gdn = VK_NULL_HANDLE;
@@ -172,7 +161,7 @@ struct GpuGraph {
     VkDescriptorSet ds_router = VK_NULL_HANDLE;
     VkDescriptorSet ds_moe_prep = VK_NULL_HANDLE;
     VkDescriptorSet ds_moe_qact = VK_NULL_HANDLE;
-    VkBuf buf_xq;   // int8 activations for gemm_q4_i8: xq[B*4096/4] | (d, d*sum q)[2*B*4096/32] at XQ_DS_OFF
+    VkBuf buf_xq;
     static constexpr uint32_t XQ_DS_OFF = PREFILL_B * 4096u / 4u;
     VkDescriptorSet ds_qx_hnorm = VK_NULL_HANDLE, ds_qx_core = VK_NULL_HANDLE, ds_qx_midsh = VK_NULL_HANDLE;
     VkDescriptorSet ds_scale_sh = VK_NULL_HANDLE;
@@ -185,14 +174,13 @@ struct GpuGraph {
               uint32_t n_drop = 0, const std::string& cache_map_path = "") {
         auto& vk = eng.vk;
         const auto& cfg = eng.cfg;
-        const uint32_t H = cfg.hidden_size; // 2048
-        const uint32_t I = cfg.moe_inter;   // 512
-        const uint32_t L = cfg.n_layers;    // 40
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.moe_inter;
+        const uint32_t L = cfg.n_layers;
         graph_max_ctx = std::min(eng.max_ctx, ctx_cap);
-        kv_cap = std::min<uint32_t>(graph_max_ctx, 8192u); // start at 8K (45 MiB), grow dynamically up to 256K!
+        kv_cap = std::min<uint32_t>(graph_max_ctx, 8192u);
         fast_q4 = use_fast_q4;
         drop_layers = n_drop;
-        // 0. Optional fast-Q4 re-quantization of heavy dense weights (Q8_0/Q6_K/Q5_K -> 4.5 bpw aligned Q4_64!)
         if (fast_q4) {
             auto tq0 = std::chrono::steady_clock::now();
             auto replace_q4 = [&](GpuTensor& gt, const std::string& name) {
@@ -217,7 +205,6 @@ struct GpuGraph {
             printf("[GPU-GRAPH] --fast-q4 re-quantized heavy dense + lm_head to 4.5-bpw aligned Q4_64 in %.2fs\n", qs);
         }
 
-        // 1. Choose which middle linear layers to skip if --drop-layers N > 0 (never drop layer 0, 39, or full_attn!)
         std::vector<bool> skip(L, false);
         if (drop_layers > 0) {
             std::vector<uint32_t> cands;
@@ -234,7 +221,6 @@ struct GpuGraph {
                    nd, L - nd, L);
         }
 
-        // 2. Pack F32 norms, conv1d, ssm params, ssm alpha/beta, router weights
         std::vector<float> norms, conv_w, ssm_par, ssm_ab, router_w;
         lg.resize(L);
 
@@ -259,7 +245,7 @@ struct GpuGraph {
                 g.qk_norm_off = (uint32_t)norms.size();
                 norms.insert(norms.end(), lw.attn_q_norm, lw.attn_q_norm + cfg.head_dim);
                 norms.insert(norms.end(), lw.attn_k_norm, lw.attn_k_norm + cfg.head_dim);
-                g.kv_cache_off = ful_idx * (2u * kv_cap * 72u); // Q4_64: 72 uint32/tok per K or V
+                g.kv_cache_off = ful_idx * (2u * kv_cap * 72u);
                 ful_idx++;
             } else {
                 g.conv_w_off = (uint32_t)conv_w.size();
@@ -320,7 +306,7 @@ struct GpuGraph {
         buf_qkv      = mk_dev((size_t)PREFILL_B * 16384u);
         buf_conv_out = mk_dev((size_t)PREFILL_B * 16384u);
         buf_core_out = mk_dev((size_t)PREFILL_B * 4096u);
-        buf_rlogits  = mk_dev((size_t)REC_OFF + (size_t)PREFILL_B * 32u);  // + route records
+        buf_rlogits  = mk_dev((size_t)REC_OFF + (size_t)PREFILL_B * 32u);
         buf_route    = mk_dev((size_t)PREFILL_B * 32u);
         buf_mid_sh     = mk_dev((size_t)PREFILL_B * I);
         buf_mid_exp    = mk_dev((size_t)PREFILL_B * 8u * I);
@@ -328,8 +314,6 @@ struct GpuGraph {
         buf_routed_out = mk_dev((size_t)PREFILL_B * 8u * H);
         buf_xq         = mk_dev((size_t)XQ_DS_OFF + (size_t)PREFILL_B * 4096u / 16u);
         buf_attn_part  = mk_dev(16u * 64u * 256u + 2048u);
-        // Hybrid MoE: readback of hnorm [PREFILL_B*H] + route records [PREFILL_B*32] (host cached),
-        // and the CPU expert output that the GPU adds into h (host coherent, read by the shader over PCIe).
         auto mk_host = [&](size_t floats, VkBufferUsageFlags usage) {
             try { return vk.create_buffer(floats * sizeof(float), usage,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, false); }
@@ -341,9 +325,6 @@ struct GpuGraph {
             buf_cpu_add[z] = mk_host((size_t)PREFILL_B * H, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             buf_h_park[z]  = mk_dev((size_t)PREFILL_B * H);
         }
-        // Decode handoff (moe_hostsync.comp), GPU-uncached: HostOut in host RAM (the host polls it),
-        // HostIn in the BAR if possible (the GPU polls it).
-        // debug: QWENVK_NO_HOSTSYNC=1 forces the fence-based decode handoff (A/B and fallback test)
         if (vk.has_host_sync && vk.op_pipes.count("moe_hostsync") && !getenv("QWENVK_NO_HOSTSYNC")) {
             const VkMemoryPropertyFlags uc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                 | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
@@ -375,7 +356,6 @@ struct GpuGraph {
             }
         }
 
-        // Pre-fill each layer's GPU expert cache (ranked by calibrated frequency or fallback router L2 norm)
         exp_map_host.assign((size_t)L * 256u, -1);
         layer_slot_exps.assign(L, {});
         for (uint32_t l = 0; l < L; ++l) {
@@ -423,7 +403,6 @@ struct GpuGraph {
             prepare_cpu_experts(eng, uncached);
             if (moe_swap > 0) swap_init(eng);
         }
-        // Pre-allocate ALL descriptor sets ONCE
         ds_rmsnorm   = vk.alloc_ds3(buf_norms, 0, buf_h, 0, buf_hnorm, 0);
         ds_conv1d    = vk.alloc_ds4(buf_conv_w, 0, buf_conv_st, 0, buf_qkv, 0, buf_conv_out, 0);
         ds_gdn       = vk.alloc_ds4(buf_conv_out, 0, buf_ssm_st, 0, buf_ssm_par, 0, buf_core_out, 0);
@@ -450,7 +429,6 @@ struct GpuGraph {
         const size_t k_byte_off  = 8192u * sizeof(float);
         const size_t v_byte_off  = (8192u + 512u) * sizeof(float);
 
-        // int8 set for a tensor with an int8 batch kernel (Q4_64 via fast-q4, or Q8_0 / Q4_K / IQ3_S)
         auto i8_ok = [](GgmlType t) { return t == GgmlType::Q8_0 || t == GgmlType::Q4_K || t == GgmlType::IQ3_S; };
         auto ds_i8 = [&](const auto& w, bool q4, const VkBuf& y, size_t y_off) {
             return (q4 || i8_ok(w.type)) ? vk.alloc_ds3(w.buf, 0, buf_xq, 0, y, y_off) : VK_NULL_HANDLE;
@@ -497,7 +475,6 @@ struct GpuGraph {
     void reset_state(Qwen35Engine& eng) {
         eng.vk.zero_device_buffer(buf_conv_st);
         eng.vk.zero_device_buffer(buf_ssm_st);
-        // buf_kv_cache does not need zeroing: op_full_attn writes pos before reading 0..pos
     }
 
     void save_recurrent_state(Qwen35Engine& eng, std::vector<uint8_t>& out) {
@@ -522,7 +499,6 @@ struct GpuGraph {
         const VkDeviceSize tok_bytes    = 72u * sizeof(uint32_t);
         const VkDeviceSize new_kv_bytes = (VkDeviceSize)ful_layers * 2u * new_cap * tok_bytes;
 
-        // 1. Save valid K/V tokens to host RAM and free old buf_kv_cache FIRST (zero transient VRAM spike!)
         const uint32_t copy_toks = std::min(valid_tokens, kv_cap);
         const size_t slice_bytes = (size_t)copy_toks * tok_bytes;
         std::vector<uint8_t> saved_kv;
@@ -537,7 +513,6 @@ struct GpuGraph {
         }
         vk.destroy_buffer(buf_kv_cache, true);
 
-        // 2. If new_kv_bytes exceeds remaining VRAM headroom, shrink expert caches in-place (destroy-first = zero spike!)
         uint32_t cur_slots = eng.layers[0].cache_slots;
         VkDeviceSize slot_stride = lg[0].slot_stride;
         VkDeviceSize headroom = (vk.vram_limit_bytes > vk.vram_allocated) ? (vk.vram_limit_bytes - vk.vram_allocated) : 0;
@@ -594,7 +569,6 @@ struct GpuGraph {
             if (moe_cpu_thr < 1.0f) prepare_cpu_experts(eng, evicted);
         }
 
-        // 3. Allocate expanded buf_kv_cache and restore saved K/V tokens
         buf_kv_cache = vk.create_buffer(new_kv_bytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
@@ -619,31 +593,21 @@ struct GpuGraph {
                kv_cap, (double)new_kv_bytes / 1048576.0, eng.layers[0].cache_slots, (double)vk.vram_allocated / 1048576.0);
     }
 
-    // ---- Hybrid MoE ----
-    // op_router_topk routes among the experts cached in VRAM. When the exact top-K router weight on
-    // uncached experts exceeds moe_cpu_thr, it keeps the cached experts at their true weight and
-    // marks the uncached ones for the CPU in a route record (layout in the shader). The CPU computes
-    // them while the GPU runs the cached ones; the GPU then adds the CPU result to h.
-    // Decode with host_sync: one submit per token. moe_hostsync.comp publishes each layer's record to
-    // host memory and waits inside the command buffer for the CPU result (host side: hs_host_loop).
-    // moe_cpu_thr >= 1 restores pure cache-only routing.
-    static constexpr uint32_t REC_OFF = PREFILL_B * 257u;  // route records in buf_rlogits (32 floats/token)
-    static constexpr uint32_t HS_HDR = 64u;                // flag words before HostOut / HostIn data
-    static constexpr uint32_t HS_MAX_ITER = 500000u;       // GPU polls per CPU wait: 0.2-0.5 s, below the 2 s TDR
+    static constexpr uint32_t REC_OFF = PREFILL_B * 257u;
+    static constexpr uint32_t HS_HDR = 64u;
+    static constexpr uint32_t HS_MAX_ITER = 500000u;
     struct HsPC { uint32_t mode, seq, rec_off, slot_off, N, max_iter; };
     float moe_cpu_thr = 0.15f;
     VkBuf buf_moe_rb[2], buf_cpu_add[2], buf_h_park[2];
     VkDescriptorSet ds_cpu_add[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    bool host_sync = false, hs_active = false;  // handoff available / used by the token being recorded
+    bool host_sync = false, hs_active = false;
     VkBuf buf_hs_out, buf_hs_in;
     VkDescriptorSet ds_hs_pub = VK_NULL_HANDLE, ds_hs_add = VK_NULL_HANDLE;
-    struct CpuExpJob { int32_t e; std::vector<std::pair<uint32_t, float>> toks; };  // (token, weight)
+    struct CpuExpJob { int32_t e; std::vector<std::pair<uint32_t, float>> toks; };
     std::vector<CpuExpJob> cpu_jobs;
     std::vector<float> cpu_acts;
-    std::vector<uint32_t> cpu_toks;          // tokens of this layer that have CPU experts
-    std::vector<BlockQ8K> cpu_xq, cpu_aq;    // Q8_K hnorm rows / SwiGLU activations
-    // Q4S copies of the IQ3_S matrices the CPU computes: [(l * 256 + e) * 3 + t], t = 0 gate,
-    // 1 up, 2 down; null = the CPU reads the GGUF row (other types, or experts cached in VRAM).
+    std::vector<uint32_t> cpu_toks;
+    std::vector<BlockQ8K> cpu_xq, cpu_aq;
     std::vector<std::unique_ptr<BlockQ4S[]>> cpu_q4s;
     bool cpu_pending = false;
     uint64_t moe_tok_layers = 0, moe_cpu_tok_layers = 0, moe_cpu_exp_toks = 0, moe_drop_exp_toks = 0, hyb_syncs = 0;
@@ -653,14 +617,11 @@ struct GpuGraph {
 
     static void drop_pages(const void* p, size_t bytes) {
 #ifdef _WIN32
-        VirtualUnlock((LPVOID)p, bytes);  // on unlocked pages: drops them from the working set
+        VirtualUnlock((LPVOID)p, bytes);
 #else
         (void)p; (void)bytes;
 #endif
     }
-    // Readies one expert matrix for CPU compute: IQ3_S is re-encoded to Q4S into q (int8 dots without
-    // grid lookups, 1.27x the bytes) and its GGUF pages leave the working set; other types are touched
-    // once, so decode takes no first-touch page faults of the model mapping.
     static void cpu_ready(const TensorInfo& m, const uint8_t* src, size_t bytes, std::unique_ptr<BlockQ4S[]>& q) {
         if (m.type == GgmlType::IQ3_S) {
             if (!q) {
@@ -676,7 +637,6 @@ struct GpuGraph {
         for (size_t o = 0; o < bytes; o += 4096) sink ^= p[o];
         (void)sink;
     }
-    // Readies (layer, expert) pairs for CPU compute (cpu_ready on their 3 matrices).
     void prepare_cpu_experts(Qwen35Engine& eng, const std::vector<std::pair<uint32_t, uint32_t>>& le) {
         auto t0 = hclk::now();
         if (cpu_q4s.empty()) cpu_q4s.resize((size_t)eng.cfg.n_layers * 256u * 3u);
@@ -860,14 +820,11 @@ struct GpuGraph {
         hyb_ms_sync = hyb_ms_route = hyb_ms_cpu = hyb_ms_tail = swap_ms_worker = 0.0;
     }
 
-    // Builds cpu_jobs / cpu_toks of layer l from B route records and counts stats. With
-    // eng.track_exp_freq (--calibrate-cache) it also accumulates the exact router mass per expert.
     void collect_jobs(Qwen35Engine& eng, uint32_t l, const float* recs, uint32_t B, uint32_t first_cpu_tok = 0) {
         cpu_jobs.clear();
         cpu_toks.clear();
         int32_t job_of[256];
         std::fill(job_of, job_of + 256, -1);
-        // debug: QWENVK_DUMP_ROUTES=<file> appends per call {layer, B} + B x (8 exact top-K ids, 8 weights) as raw u32/f32
         static FILE* route_dump = getenv("QWENVK_DUMP_ROUTES") ? fopen(getenv("QWENVK_DUMP_ROUTES"), "wb") : nullptr;
         if (route_dump) { const uint32_t hd[2] = {l, B}; fwrite(hd, sizeof(uint32_t), 2u, route_dump); }
         for (uint32_t bt = 0; bt < B; ++bt) {
@@ -900,8 +857,6 @@ struct GpuGraph {
         if (route_dump && l + 1u == eng.cfg.n_layers) fflush(route_dump);
     }
 
-    // Call right after the router top-K barrier. host_sync decode: records the publish of the route
-    // record. Otherwise: ends the current submit and reads back hnorm and the B route records.
     void hyb_mid(Qwen35Engine& eng, uint32_t l, uint32_t B, uint32_t first_cpu_tok = 0) {
         cpu_pending = false;
         auto& vk = eng.vk;
@@ -941,8 +896,6 @@ struct GpuGraph {
         hyb_ms_route += ms_since(t0);
     }
 
-    // Call after the routed-expert output is in h. Runs the CPU experts while the GPU MoE
-    // executes (run_cpu_experts submits it), then records h += cpu_out.
     void hyb_end(Qwen35Engine& eng, uint32_t l, uint32_t B) {
         auto& vk = eng.vk;
         const uint32_t H = eng.cfg.hidden_size;
@@ -970,8 +923,6 @@ struct GpuGraph {
         vk.cmd_barrier();
     }
 
-    // CPU experts of cpu_jobs: X holds hnorm rows (token bt at X + bt * H), the B x H result goes to
-    // dst. With submit, the open command buffer is submitted once the workers have started.
     void run_cpu_experts(Qwen35Engine& eng, uint32_t l, uint32_t B, const float* X, float* dst, bool submit) {
         const LayerWeights& lw = eng.layers[l];
         const uint32_t H = eng.cfg.hidden_size, I = eng.cfg.moe_inter;
@@ -1039,7 +990,7 @@ struct GpuGraph {
                     cpu_acts[(aoff[j] + i) * I + r0 + k] = gv / (1.0f + std::exp(-gv)) * u[k * nt + i];
                 }
         });
-        if (submit) eng.vk.submit_batch();  // after launch: the workers already compute while the driver submits
+        if (submit) eng.vk.submit_batch();
         eng.pool.wait();
         cpu_aq.resize(aoff[nj] * nbI);
         par((aoff[nj] + QA - 1) / QA, [&](size_t id) {
@@ -1068,13 +1019,10 @@ struct GpuGraph {
         eng.pool.wait();
     }
 
-    // Host side of a host_sync decode token, after its submit: per MoE layer, wait for the GPU's
-    // route record; if the token has CPU experts, compute them and release the result to the GPU.
-    // Returns early if the GPU gave up waiting (it then skips the remaining CPU results).
     void hs_host_loop(Qwen35Engine& eng) {
         auto& vk = eng.vk;
         const uint32_t H = eng.cfg.hidden_size;
-        volatile const uint32_t* oflag = (volatile const uint32_t*)buf_hs_out.mapped;  // [0] seq, [1] GPU timeouts
+        volatile const uint32_t* oflag = (volatile const uint32_t*)buf_hs_out.mapped;
         volatile uint32_t* iflag = (volatile uint32_t*)buf_hs_in.mapped;
         const float* slots = (const float*)buf_hs_out.mapped + HS_HDR;
         float* cpu_res = (float*)buf_hs_in.mapped + HS_HDR;
@@ -1093,13 +1041,13 @@ struct GpuGraph {
             std::atomic_thread_fence(std::memory_order_acquire);
             hyb_ms_sync += ms_since(t0); ++hyb_syncs;
             t0 = hclk::now();
-            const float* slot = slots + (size_t)l * (32u + H);  // route record, then hnorm
+            const float* slot = slots + (size_t)l * (32u + H);
             collect_jobs(eng, l, slot, 1);
             hyb_ms_route += ms_since(t0);
             if (cpu_jobs.empty()) continue;
             t0 = hclk::now();
             run_cpu_experts(eng, l, 1, slot + 32, cpu_res, false);
-            _mm_sfence();  // the result (write-combined BAR) lands before the flag
+            _mm_sfence();
             iflag[0] = l + 1u;
             _mm_sfence();
             hyb_ms_cpu += ms_since(t0);
@@ -1113,8 +1061,8 @@ struct GpuGraph {
         }
         auto& vk = eng.vk;
         const auto& cfg = eng.cfg;
-        const uint32_t H = cfg.hidden_size; // 2048
-        const uint32_t I = cfg.moe_inter;   // 512
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.moe_inter;
         const uint32_t K_use = (eng.active_top_k > 0 && eng.active_top_k <= cfg.n_experts_used)
                                 ? eng.active_top_k : cfg.n_experts_used;
 
@@ -1148,7 +1096,7 @@ struct GpuGraph {
         vk.begin_batch();
         swap_apply(eng);
         hs_active = host_sync && (moe_cpu_thr < 1.0f || eng.track_exp_freq);
-        if (hs_active) {  // the GPU is idle here: reset the previous token's handoff flags
+        if (hs_active) {
             ((volatile uint32_t*)buf_hs_out.mapped)[0] = 0u;
             ((volatile uint32_t*)buf_hs_out.mapped)[1] = 0u;
             ((volatile uint32_t*)buf_hs_in.mapped)[0] = 0u;
@@ -1158,7 +1106,6 @@ struct GpuGraph {
             const auto& g  = lg[l];
             if (g.skip_layer) continue;
 
-            // Pre-attention RMSNorm: h -> hnorm
             NormPC npc{H, g.attn_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
             vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc, sizeof(npc), 1);
             vk.cmd_barrier();
@@ -1173,7 +1120,6 @@ struct GpuGraph {
                 vk.cmd_dispatch(vk.pipelines.at((uint32_t)lw.attn_v.type), vk.pipe_layout, g.ds_attn_v, &pcv, sizeof(pcv), (lw.attn_v.M + 3u) / 4u);
                 vk.cmd_barrier();
 
-                // Split-K attention: pass 1 computes per-chunk partials, pass 2 merges them.
                 uint32_t total_pos = pos + 1u;
                 uint32_t nsplit = std::min(40u, (total_pos + 63u) / 64u);
                 uint32_t chunk = (total_pos + nsplit - 1u) / nsplit;
@@ -1211,19 +1157,16 @@ struct GpuGraph {
                 vk.cmd_barrier();
             }
 
-            // Post-attention RMSNorm: h -> hnorm
             NormPC npc2{H, g.post_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
             vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc2, sizeof(npc2), 1);
             vk.cmd_barrier();
 
-            // Coalesced router matvec + Shared expert SwiGLU in parallel
             MatvecPC pc_rmv{257u, H, g.router_w_off, 1.0f, 0};
             FusedSwigluPC fspc{I, H, 0, 0, 0};
             vk.cmd_dispatch(p_f32, vk.pipe_layout, ds_router_mv, &pc_rmv, sizeof(pc_rmv), (257u + 3u) / 4u);
             vk.cmd_dispatch(vk.fused_pipelines.at((uint32_t)lw.ffn_gate_shexp.type), vk.pipe_layout_fused, g.ds_shexp_swiglu, &fspc, sizeof(fspc), I);
             vk.cmd_barrier();
 
-            // 1-KiB router softmax/top-K + scale_sh in parallel
             RoutPC rpc{g.exp_map_off, K_use, moe_cpu_thr, REC_OFF};
             AddPC  spc{I, 2u};
             vk.cmd_dispatch(p_router, vk.pipe_layout_fused, ds_router,   &rpc, sizeof(rpc), 1);
@@ -1231,14 +1174,12 @@ struct GpuGraph {
             vk.cmd_barrier();
             hyb_mid(eng, l, 1);
 
-            // Routed SwiGLU + Shared down_proj in parallel
             RExpPC repc{I, H, g.slot_stride, g.up_rel_off, K_use};
             MatvecPC pcd{H, I, 0, 1.0f, 1u};
             vk.cmd_dispatch(p_rswi, vk.pipe_layout_fused, g.ds_routed_swiglu, &repc, sizeof(repc), (I + 3u) / 4u, K_use);
             vk.cmd_dispatch(vk.pipelines.at((uint32_t)lw.ffn_down_shexp.type), vk.pipe_layout, g.ds_shexp_down, &pcd, sizeof(pcd), (H + 3u) / 4u);
             vk.cmd_barrier();
 
-            // Routed down_proj -> h (add=1)
             RExpPC rdpc{H, I, g.slot_stride, g.down_rel_off, K_use};
             VkPipeline p_rd = (lw.down_exps_cpu.type == GgmlType::Q4_K) ? p_rd_q4k : p_rd_iq3;
             vk.cmd_dispatch(p_rd, vk.pipe_layout_fused, g.ds_routed_down, &rdpc, sizeof(rdpc), (H + 3u) / 4u);
@@ -1275,8 +1216,8 @@ struct GpuGraph {
         if (toks.empty()) return;
         auto& vk = eng.vk;
         const auto& cfg = eng.cfg;
-        const uint32_t H = cfg.hidden_size; // 2048
-        const uint32_t I = cfg.moe_inter;   // 512
+        const uint32_t H = cfg.hidden_size;
+        const uint32_t I = cfg.moe_inter;
         const uint32_t K_use = (eng.active_top_k > 0 && eng.active_top_k <= cfg.n_experts_used)
                                ? eng.active_top_k : cfg.n_experts_used;
 
@@ -1329,7 +1270,6 @@ struct GpuGraph {
         struct RedPC   { uint32_t M, K_use; };
 
         uint32_t B = 0, cur_pos = 0, btiles = 0;
-        // ds_i8 != null: int8 kernel on buf_xq (X must already be quantized by quant_x); q4f: weights are Q4_64
         auto dispatch_gemm = [&](GgmlType t, bool use_q4f, VkDescriptorSet ds, VkDescriptorSet ds_i8, const GemmPC& pc) {
             if (ds_i8 != VK_NULL_HANDLE) {
                 GemmPC pq = pc; pq.pad = XQ_DS_OFF;
@@ -1338,7 +1278,7 @@ struct GpuGraph {
             } else if (t == GgmlType::IQ3_S || t == GgmlType::Q4_K) {
                 vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + 63u) / 64u, (B + 63u) / 64u, 1);
             } else {
-                uint32_t rt = (t == GgmlType::Q8_0) ? 64u : 4u; // q8_0 covers 64 rows/workgroup
+                uint32_t rt = (t == GgmlType::Q8_0) ? 64u : 4u;
                 vk.cmd_dispatch(gemm_pipe(t), vk.pipe_layout, ds, &pc, sizeof(pc), (pc.M + rt - 1u) / rt, btiles, 1);
             }
         };
@@ -1367,7 +1307,7 @@ struct GpuGraph {
                 FullPC fpc{cur_pos, kv_cap, 8192u, 8192u + 512u, g.kv_cache_off, g.qk_norm_off, cfg.rms_eps, cfg.rope_theta, B};
                 vk.cmd_dispatch(p_kvw,    vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  B, 1);
                 vk.cmd_barrier();
-                vk.cmd_dispatch(p_full_b, vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  (B + 7u) / 8u, 1);  // 8 tokens per workgroup
+                vk.cmd_dispatch(p_full_b, vk.pipe_layout_fused, ds_full_attn, &fpc, sizeof(fpc), 2,  (B + 7u) / 8u, 1);
                 vk.cmd_barrier();
                 GemmPC pco{H, 4096u, B, H, 4096u, 1u, 0, 0};
                 quant_x(ds_qx_core, 4096u);
@@ -1389,7 +1329,7 @@ struct GpuGraph {
                 GdnBPC gpc{g.ssm_st_off, g.ssm_par_off, 8192u, 12288u, cfg.rms_eps, eng.ssm_a_is_neg_exp ? 1u : 0u, B, 16384u};
                 vk.cmd_dispatch(p_gdn_pre, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 16, B, 1);
                 vk.cmd_barrier();
-                vk.cmd_dispatch(p_gdn_b, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, 128u / 64u, 1);  // CW = 64 columns
+                vk.cmd_dispatch(p_gdn_b, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, 128u / 64u, 1);
                 vk.cmd_barrier();
                 vk.cmd_dispatch(p_gdn_out, vk.pipe_layout_fused, ds_gdn, &gpc, sizeof(gpc), 32, B, 1);
                 vk.cmd_barrier();
@@ -1399,7 +1339,6 @@ struct GpuGraph {
                 vk.cmd_barrier();
             }
 
-            // Post-attention RMSNorm + MoE
             NormPC npc2{H, g.post_norm_off, cfg.rms_eps, eng.norm_zero_centered ? 1u : 0u};
             vk.cmd_dispatch(p_norm, vk.pipe_layout, ds_rmsnorm, &npc2, sizeof(npc2), 1, B, 1);
             vk.cmd_barrier();
@@ -1434,22 +1373,21 @@ struct GpuGraph {
             vk.cmd_dispatch(p_moe_prep, vk.pipe_layout_fused, ds_moe_prep, &prpc, sizeof(prpc), n_slots + B, 1, 1);
             if (g.ds_shexp_down_i8 != VK_NULL_HANDLE) quant_x(ds_qx_midsh, I, false);
             vk.cmd_barrier();
-            vk.cmd_dispatch(p_rswi_b, vk.pipe_layout_fused, g.ds_routed_swiglu_b, &rswpc, sizeof(rswpc), (I + 31u) / 32u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
+            vk.cmd_dispatch(p_rswi_b, vk.pipe_layout_fused, g.ds_routed_swiglu_b, &rswpc, sizeof(rswpc), (I + 31u) / 32u, n_slots, (B + 31u) / 32u);
             dispatch_gemm(lw.ffn_down_shexp.type, false, g.ds_shexp_down, g.ds_shexp_down_i8, pcd);
             vk.cmd_barrier();
             struct { uint32_t I, H, B; } qapc{I, H, B};
-            vk.cmd_dispatch(p_moe_qact, vk.pipe_layout_fused, ds_moe_qact, &qapc, sizeof(qapc), B * 8u, 1, 1);   // mid_exp -> int8
+            vk.cmd_dispatch(p_moe_qact, vk.pipe_layout_fused, ds_moe_qact, &qapc, sizeof(qapc), B * 8u, 1, 1);
             vk.cmd_barrier();
             RExpBPC rdpc{H, I, g.slot_stride, g.down_rel_off, K_use, B, 0, 0};
             VkPipeline p_rd_b = (lw.down_exps_cpu.type == GgmlType::Q4_K) ? p_rd_q4k_b : p_rd_iq3_b;
-            vk.cmd_dispatch(p_rd_b, vk.pipe_layout_fused, g.ds_routed_down_b, &rdpc, sizeof(rdpc), (H + 63u) / 64u, n_slots, (B + 31u) / 32u);  // z = 32-token chunks
+            vk.cmd_dispatch(p_rd_b, vk.pipe_layout_fused, g.ds_routed_down_b, &rdpc, sizeof(rdpc), (H + 63u) / 64u, n_slots, (B + 31u) / 32u);
             vk.cmd_barrier();
             RedPC redpc{H, K_use};
             vk.cmd_dispatch(p_red_r, vk.pipe_layout, ds_reduce_routed, &redpc, sizeof(redpc), (H + 255u) / 256u, B, 1);
             vk.cmd_barrier();
         };
         auto record_logits = [&]() {
-            // Copy last token's hidden state h[(B-1)*H .. B*H] to h[0..H], then run final norm + lm_head
             VkBufferCopy cp{(VkDeviceSize)(B - 1u) * H * sizeof(float), 0, (VkDeviceSize)H * sizeof(float)};
             vk.vkCmdCopyBuffer(vk.cmd, buf_h.buffer, buf_h.buffer, 1, &cp);
             vk.cmd_barrier();
@@ -1598,4 +1536,4 @@ struct GpuGraph {
     }
 };
 
-} // namespace q35
+}

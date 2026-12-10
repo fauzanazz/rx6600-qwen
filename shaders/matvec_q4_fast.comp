@@ -1,10 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// Ultra-fast 100% uint32-aligned Q4_64 format: 9 uint32 (36 bytes) per 64 weights (4.5 bpw)
-// Word 0: packHalf2x16(d0, d1)
-// Words 1..4: 32 4-bit weights (unsigned 0..15, bias -8) for block 0 (8 nibbles/word)
-// Words 5..8: 32 4-bit weights (unsigned 0..15, bias -8) for block 1 (8 nibbles/word)
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
@@ -40,7 +36,7 @@ void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= pc.M) return;
     uint tid = gl_LocalInvocationID.x;
-    uint nb64 = pc.K >> 6u; // K / 64
+    uint nb64 = pc.K >> 6u;
     uint row_base = pc.w_off_u32 + row * nb64 * 9u;
 
     float sum = 0.0;

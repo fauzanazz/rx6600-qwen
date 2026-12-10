@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Zero-firewall WSL2 -> Windows 127.0.0.1:8085 HTTP/SSE bridge via WSL interop."""
 import http.server
 import socketserver
 import subprocess

@@ -70,13 +70,12 @@ int main(int argc, char** argv) {
     try {
         q35::Qwen35Engine eng;
         q35::GpuGraph graph;
-        graph.moe_cpu_thr = calibrate_path.empty() ? moe_cpu_thr : 0.0f;  // calibration needs the exact route
+        graph.moe_cpu_thr = calibrate_path.empty() ? moe_cpu_thr : 0.0f;
         graph.moe_swap = moe_swap;
         eng.active_top_k = top_k;
         eng.gpu_only_experts = gpu_only_experts;
         if (use_gpu_graph) {
             eng.skip_cpu_state = true;
-            // Dynamic KV cache starts at min(ctx_len, 8192) (~45 MiB) and grows on demand up to 256K!
             uint32_t init_kv = std::min<uint32_t>(ctx_len, 8192u);
             uint64_t kv_mb = ((uint64_t)10 * 2 * init_kv * 72 * 4) / (1024 * 1024);
             uint64_t scratch_mb = ((uint64_t)(q35::GpuGraph::PREFILL_B - 64u) * 64300u * 4u + (1u << 20) - 1u) >> 20;
@@ -90,7 +89,7 @@ int main(int argc, char** argv) {
             eng.custom_forward = [&](int32_t tok, uint32_t pos, std::vector<float>* out) {
                 graph.forward_token(eng, tok, pos, out);
             };
-            static const bool seq_prefill = getenv("QWENVK_SEQ_PREFILL") != nullptr;  // debug: decode-path prefill as reference
+            static const bool seq_prefill = getenv("QWENVK_SEQ_PREFILL") != nullptr;
             eng.custom_prefill = [&](const std::vector<int32_t>& toks, uint32_t pos0, std::vector<float>* out) {
                 if (!seq_prefill) { graph.forward_batch(eng, toks, pos0, out); return; }
                 for (size_t i = 0; i < toks.size(); ++i)
@@ -124,7 +123,6 @@ int main(int argc, char** argv) {
                 return (cos_s > 0.999999 && aa == ab);
             };
 
-            // Cold ground truth for turn2a and turn2b
             std::vector<float> ref_2a, ref_2b, l1, l2a, l2b;
             eng.reset_state(); eng.forward_prefill(turn2a, 0, &ref_2a);
             eng.reset_state(); eng.forward_prefill(turn2b, 0, &ref_2b);
@@ -149,8 +147,6 @@ int main(int argc, char** argv) {
             return ok ? 0 : 5;
         }
         if (test_moe_kl && use_gpu_graph) {
-            // Teacher-forced hybrid MoE quality on the prompt (first 256 tokens): per-position
-            // KL(exact || approx) and top-1 agreement; exact = --moe-cpu-thr 0 (all experts computed).
             auto toks = eng.gguf.encode(prompt);
             if (toks.size() > 256) toks.resize(256);
             const size_t n = toks.size(), V = eng.cfg.vocab_size;
@@ -167,7 +163,7 @@ int main(int argc, char** argv) {
                     double s = 0.0;
                     for (float x : lg) s += std::exp((double)x - m);
                     const float lse = m + (float)std::log(s);
-                    for (float& x : lg) x -= lse;  // log-probs
+                    for (float& x : lg) x -= lse;
                     float* r = ref.data() + i * V;
                     if (thr == 0.0f) { std::copy(lg.begin(), lg.end(), r); continue; }
                     for (size_t v = 0; v < V; ++v) kl += std::exp((double)r[v]) * ((double)r[v] - lg[v]);
@@ -179,7 +175,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (test_batch_equiv && use_gpu_graph) {
-            std::string tp;  // ~1.2 * PREFILL_B tokens: spans a full batch plus a partial one
+            std::string tp;
             for (uint32_t r = 0; r < 10u * q35::GpuGraph::PREFILL_B / 256u; ++r) tp += "Explain how a modern GPU memory hierarchy works, including registers, shared memory, L1 and L2 caches, and GDDR6 VRAM bandwidth. ";
             auto toks = eng.gguf.encode(tp);
             printf("[BATCH-TEST] Checking numerical equivalence on %zu tokens (forward_token vs forward_batch)...\n", toks.size());
@@ -208,7 +204,6 @@ int main(int argc, char** argv) {
             double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
             printf("[BATCH-TEST] cos=%.7f  max_err=%.2e  top1=(%d vs %d) | seq=%.1f tok/s vs batch=%.1f tok/s (%.2fx)\n",
                    cos_sim, max_err, arg_r, arg_b, toks.size() / seq_s, toks.size() / bat_s, seq_s / bat_s);
-            // Benchmark 128, 512, 2048 token prefill
             for (uint32_t ntok : {128u, 512u, 2048u}) {
                 std::vector<int32_t> bench_toks(ntok);
                 for (uint32_t i = 0; i < ntok; ++i) bench_toks[i] = toks[i % toks.size()];
@@ -250,7 +245,7 @@ int main(int argc, char** argv) {
                 "<|im_start|>user\nSolve 3x + 7 = 28 and summarize why Mixture-of-Experts models scale efficiently.<|im_end|>\n"
                 "<|im_start|>assistant\nSubtract 7 from both sides to get 3x = 21, so x = 7. "
                 "Mixture-of-Experts activates only top-K experts per token, keeping FLOPs small while scaling total parameter capacity.<|im_end|>\n";
-            auto ctoks = eng.gguf.encode(prompt_from_file ? prompt : std::string(corpus));  // --prompt-file replaces the built-in corpus
+            auto ctoks = eng.gguf.encode(prompt_from_file ? prompt : std::string(corpus));
             printf("[CALIBRATE] Running exact 256-expert forward pass over %zu diverse tokens...\n", ctoks.size());
             auto tc0 = std::chrono::steady_clock::now();
             eng.forward_prefill(ctoks, 0, nullptr);
@@ -261,7 +256,6 @@ int main(int argc, char** argv) {
             }
             std::ofstream of(calibrate_path, std::ios::binary);
             of.write((const char*)eng.exp_freq.data(), eng.exp_freq.size() * sizeof(float));
-            // Compute exact probability-mass coverage for top-58 and top-80 experts
             double tot_mass = 0.0, top58 = 0.0, top80 = 0.0, l2_80 = 0.0;
             for (uint32_t l = 0; l < eng.cfg.n_layers; ++l) {
                 std::vector<float> v(eng.exp_freq.begin() + l * 256, eng.exp_freq.begin() + (l + 1) * 256);
@@ -317,7 +311,6 @@ int main(int argc, char** argv) {
             printf("[DUMP] Wrote %zu float32 logits to %s\n", logits.size(), dump_logits_path.c_str());
         }
 
-        // Check NaNs/Infs in initial logits
         int bad = 0;
         for (float v : logits) if (!std::isfinite(v)) bad++;
         if (bad > 0) {

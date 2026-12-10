@@ -43,7 +43,6 @@ inline float bf16_to_fp32(uint16_t b) {
     return out;
 }
 
-// GGML block structs (packed to exact GGML layout)
 #pragma pack(push, 1)
 struct BlockQ8_0 {
     uint16_t d;
@@ -93,7 +92,6 @@ inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     }
 }
 
-// Dequantize a single row of n elements into float* y
 inline void dequantize_row(GgmlType type, const uint8_t* src, float* y, size_t n) {
     switch (type) {
         case GgmlType::F32:
@@ -242,7 +240,6 @@ inline void dequantize_row(GgmlType type, const uint8_t* src, float* y, size_t n
     }
 }
 
-// Fast fused dot product: dot(quantized_row, fp32_x) — used for CPU AVX2 cold experts & fallback
 inline float vec_dot(GgmlType type, const uint8_t* w, const float* x, size_t n) {
     if (type == GgmlType::F32) {
         const float* wf = (const float*)w;
@@ -438,7 +435,6 @@ inline float vec_dot(GgmlType type, const uint8_t* w, const float* x, size_t n) 
         return total;
 #endif
     }
-    // General fallback: stack dequantize per 256-elem chunk
     alignas(32) float buf[256];
     size_t bs = ggml_type_block_size(type);
     size_t bbytes = ggml_type_byte_size(type);
@@ -452,14 +448,12 @@ inline float vec_dot(GgmlType type, const uint8_t* w, const float* x, size_t n) 
     return sum;
 }
 
-// ---- int8 activation path for CPU experts (ggml block_q8_K layout, AVX2 dots ported from ggml) ----
 struct BlockQ8K {
     float d;
     int8_t qs[256];
-    int16_t bsums[16];  // sums of qs in groups of 16 (Q4_K mins)
+    int16_t bsums[16];
 };
 
-// x[n] (n % 256 == 0) -> n/256 blocks, symmetric scale amax/127 so |q| <= 127 (sign flips cannot overflow)
 inline void quantize_row_q8k(const float* x, BlockQ8K* y, size_t n) {
     for (size_t i = 0; i < n / 256; ++i, x += 256) {
         float amax = 0.f;
@@ -497,7 +491,6 @@ inline float hsum_f32x8(__m256 v) {
 #endif
 
 #ifdef __AVX2__
-// IQ3_S sub-blocks 2p, 2p+1 of one block: grid magnitudes g1, g2 (unsigned bytes) and sign masks s1, s2 (0xFF = negative)
 inline void iq3s_decode64(const BlockIQ3_S& b, int p, __m256i& g1, __m256i& g2, __m256i& s1, __m256i& s2) {
     alignas(32) static constexpr uint8_t k_mask1[32] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                                         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3};
@@ -525,7 +518,6 @@ inline void iq3s_decode64(const BlockIQ3_S& b, int p, __m256i& g1, __m256i& g2, 
 }
 #endif
 
-// dot(quantized weight row, Q8_K activations), n % 256 == 0
 inline float vec_dot_q8k(GgmlType type, const uint8_t* w, const BlockQ8K* y, size_t n) {
     const size_t nb = n / 256;
 #ifdef __AVX2__
@@ -576,7 +568,6 @@ inline float vec_dot_q8k(GgmlType type, const uint8_t* w, const BlockQ8K* y, siz
         return hsum_f32x8(acc) - accm;
     }
 #endif
-    // other types: dequantize each 256-block and dot it with the int8 activations
     alignas(32) float buf[256];
     const size_t bb = ggml_type_byte_size(type) * (256 / ggml_type_block_size(type));
     float sum = 0.f;
@@ -589,14 +580,10 @@ inline float vec_dot_q8k(GgmlType type, const uint8_t* w, const BlockQ8K* y, siz
     return sum;
 }
 
-// ---- Q4S: lossless 4-bit re-encoding of IQ3_S for CPU dots ----
-// An IQ3_S weight is d * ls * v, ls = 2*scale+1 per 32 weights, v = ±grid in {±1, ±3, .., ±15}.
-// Q4S stores q = (v + 15) / 2 as a nibble (v = 2q - 15), so a dot needs one maddubs per 32
-// weights instead of 8 grid lookups: ~1.3x the bytes of IQ3_S, but no longer compute-bound.
 struct BlockQ4S {
     float d;
-    int8_t ls[8];     // 2*scale+1 per 32-weight sub-block
-    uint8_t qs[128];  // 32 bytes per sub-block pair (2p, 2p+1): low nibble = weight k of 2p, high = weight k of 2p+1
+    int8_t ls[8];
+    uint8_t qs[128];
 };
 static_assert(sizeof(BlockQ4S) == 140, "BlockQ4S size");
 
@@ -611,7 +598,6 @@ inline void transcode_iq3s_q4s(const BlockIQ3_S* x, BlockQ4S* y, size_t nb) {
         for (int p = 0; p < 4; ++p) {
             __m256i g1, g2, s1, s2;
             iq3s_decode64(b, p, g1, g2, s1, s2);
-            // g odd in 1..15: q = (g >> 1) ^ 8 for +g, (g >> 1) ^ 7 for -g (s = 0xFF)
             const __m256i q1 = _mm256_xor_si256(_mm256_xor_si256(_mm256_and_si256(_mm256_srli_epi16(g1, 1), m7), m8), _mm256_and_si256(s1, m15));
             const __m256i q2 = _mm256_xor_si256(_mm256_xor_si256(_mm256_and_si256(_mm256_srli_epi16(g2, 1), m7), m8), _mm256_and_si256(s2, m15));
             _mm256_storeu_si256((__m256i*)(o.qs + 32 * p), _mm256_or_si256(q1, _mm256_slli_epi16(q2, 4)));
@@ -634,8 +620,6 @@ inline void transcode_iq3s_q4s(const BlockIQ3_S* x, BlockQ4S* y, size_t nb) {
     }
 }
 
-// dot(Q4S row, Q8_K activations) over nb 256-blocks; equals vec_dot_q8k on the source IQ3_S row:
-// sum ls * v * y = 2 * sum ls * q * y - 15 * sum ls * ysum, ysum per 32 from the Q8_K bsums.
 inline float vec_dot_q4s_q8k(const BlockQ4S* x, const BlockQ8K* y, size_t nb) {
 #ifdef __AVX2__
     const __m256i m4 = _mm256_set1_epi8(0x0F);
@@ -652,7 +636,7 @@ inline float vec_dot_q4s_q8k(const BlockQ4S* x, const BlockQ8K* y, size_t nb) {
             acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p2, _mm256_set1_epi16(x[i].ls[2 * p + 1])));
         }
         const __m128i ls = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)x[i].ls));
-        const __m256i lsd = _mm256_set_m128i(_mm_unpackhi_epi16(ls, ls), _mm_unpacklo_epi16(ls, ls));  // ls[k] at 2k, 2k+1
+        const __m256i lsd = _mm256_set_m128i(_mm_unpackhi_epi16(ls, ls), _mm_unpacklo_epi16(ls, ls));
         const __m256i corr = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)y[i].bsums), lsd);
         const __m256i v = _mm256_sub_epi32(_mm256_slli_epi32(acc, 1), _mm256_sub_epi32(_mm256_slli_epi32(corr, 4), corr));
         accf = _mm256_fmadd_ps(_mm256_set1_ps(x[i].d * y[i].d), _mm256_cvtepi32_ps(v), accf);
@@ -674,18 +658,15 @@ inline float vec_dot_q4s_q8k(const BlockQ4S* x, const BlockQ8K* y, size_t nb) {
 #endif
 }
 
-// One weight row dotted with several Q8_K vectors (prefill: one expert, many tokens). With reuse,
-// IQ3_S / Q4S rows are unpacked once to signed int8 + per-32 scales, because the grid decode costs
-// more than the int8 dot itself; other types and single dots read the row in place.
 struct RowDot {
     GgmlType type = GgmlType::F32;
     const uint8_t* src = nullptr;
     size_t n = 0;
     bool unpacked = false;
-    std::vector<int8_t> w;   // signed weights (|w| <= 15)
-    std::vector<int16_t> ls; // 2*scale+1 per 32
-    std::vector<float> d;    // per 256
-    const BlockQ4S* q4 = nullptr;  // Q4S source (set_q4s)
+    std::vector<int8_t> w;
+    std::vector<int16_t> ls;
+    std::vector<float> d;
+    const BlockQ4S* q4 = nullptr;
 
     void set_q4s(const BlockQ4S* x, size_t n_, bool reuse) {
         q4 = x; n = n_; unpacked = reuse;
@@ -695,7 +676,6 @@ struct RowDot {
             d[i] = x[i].d;
             for (int k = 0; k < 8; ++k) ls[8 * i + k] = x[i].ls[k];
 #ifdef __AVX2__
-            // prefill unpacks every row it uses: with the scalar loop, its CPU experts were ~1.7x slower than with IQ3_S rows
             const __m256i m4 = _mm256_set1_epi8(15);
             for (int p = 0; p < 4; ++p) {
                 const __m256i q = _mm256_loadu_si256((const __m256i*)(x[i].qs + 32 * p));
@@ -731,7 +711,7 @@ struct RowDot {
                 _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p),      _mm256_sub_epi8(_mm256_xor_si256(s1, g1), s1));
                 _mm256_storeu_si256((__m256i*)(w.data() + 256 * i + 64 * p + 32), _mm256_sub_epi8(_mm256_xor_si256(s2, g2), s2));
 #else
-                for (int h = 0; h < 2; ++h) {  // sub-block 2p+h
+                for (int h = 0; h < 2; ++h) {
                     const int sb = 2 * p + h;
                     for (int l = 0; l < 4; ++l) {
                         const uint8_t* qs = x[i].qs + 8 * sb + 2 * l;
@@ -876,4 +856,4 @@ inline void dotn_q4k_q8k(const BlockQ4_K* x, const BlockQ8K* const* y, int n, si
 #endif
 }
 
-} // namespace q35
+}

@@ -1,20 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// One workgroup of 256 threads per token: reads 257 precomputed floats from rlog
-// (rlog[0..255] = router logits, rlog[256] = sh_gate_logit), computes softmax, the exact top-K
-// and the top-K among GPU-cached experts, writes the route (slots, weights, sh_scale) and a
-// route record for the host (hybrid MoE, see GpuGraph::hyb_mid).
-//
-// Route: if the exact top-K weight on uncached experts (miss) is <= thr, the cached top-K with
-// weights renormalized over those K (cache-only). Otherwise the exact top-K: cached experts keep
-// their true weight, uncached get weight 0. The smallest uncached experts are dropped while the
-// dropped weight stays <= thr (the bound cache-only tokens accept); the CPU computes the rest.
-// thr >= 1 disables the CPU path.
-//
-// Record (32 floats at rec_off + token * 32): [0..7] exact top-K expert ids, [8..15] their
-// weights (renormalized over K), [16..23] class per k (0 GPU, 1 CPU, 2 not computed, 3 k >= K),
-// [24] 1 if the token has CPU experts, [25] miss.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) buffer BufLogits       { float rlog[]; };
@@ -43,9 +29,7 @@ void main() {
     uint loff = bt * 257u;
     uint roff = bt * 32u;
     uint coff = pc.rec_off + bt * 32u;
-    // 1. Read precomputed router logit for expert tid
     float logit = rlog[loff + tid];
-    // 2. Workgroup max for numerically stable softmax
     float sg_max = subgroupMax(logit);
     if (subgroupElect()) s_sub[gl_SubgroupID] = sg_max;
     barrier();

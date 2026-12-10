@@ -2,7 +2,6 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_GOOGLE_include_directive : require
 
-// Dispatch: (M=512, K_use, 1) -> computes ALL K_use routed experts' SwiGLU in ONE dispatch!
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufCache { uint w[]; };
@@ -13,8 +12,8 @@ layout(std430, binding = 3) writeonly buffer BufY     { float y[]; };
 layout(push_constant) uniform PC {
     uint M;
     uint K;
-    uint slot_stride; // bytes per cache slot
-    uint up_rel_off;  // byte offset of up inside a slot (gate is at 0)
+    uint slot_stride;
+    uint up_rel_off;
     uint K_use;
 } pc;
 

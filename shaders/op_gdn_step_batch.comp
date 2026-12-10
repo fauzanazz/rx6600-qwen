@@ -1,16 +1,10 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
-// GDN prefill pass 2: the FP32 delta-rule scan over B tokens. Dispatch (32, 128 / CW, 1).
-// Columns j of the per-head 128x128 state are independent once q/k are normalized and decay/beta
-// precomputed (op_gdn_prep_batch), so each workgroup owns CW columns of one v-head:
-// 4x more workgroups than one-per-head, and no barrier inside a token step (only one per TC-token
-// chunk staged in LDS). RS adjacent lanes share a column, each owning RPL rows of S in registers.
-// Writes the raw head output; op_gdn_out_batch applies the gated RMSNorm.
 #define CW 64u
 #define RS 4u
 #define RPL (128u / RS)
 #define TC 16u
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   // CW * RS
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufIn  { float inp[]; };
 layout(std430, binding = 1)           buffer BufSt  { float st[]; };
@@ -22,7 +16,6 @@ layout(push_constant) uniform PC {
     uint ssm_a_neg_exp, B, in_stride;
 } pc;
 
-// row i stored at i + (i >> 5): the RS lanes of a column read different banks
 shared float sq[TC][132];
 shared float sk[TC][132];
 shared float sdec[TC];
@@ -43,7 +36,7 @@ void main() {
 
     for (uint b0 = 0u; b0 < pc.B; b0 += TC) {
         uint n = min(TC, pc.B - b0);
-        barrier();   // previous chunk fully consumed
+        barrier();
         for (uint idx = lid; idx < n * 256u; idx += CW * RS) {
             uint t = idx >> 8u, w = idx & 255u, i = w & 127u;
             float v = inp[(b0 + t) * pc.in_stride + (w >> 7u) * 2048u + kh * 128u + i];

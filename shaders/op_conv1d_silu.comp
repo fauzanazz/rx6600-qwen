@@ -1,7 +1,6 @@
 #version 460
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// Binding 0: conv_w (cdim * 4), Binding 1: conv_state (3 * cdim), Binding 2: qkv_in (cdim), Binding 3: conv_out (cdim)
 layout(std430, binding = 0) readonly  buffer BufW  { float cw[]; };
 layout(std430, binding = 1)           buffer BufSt { float st[]; };
 layout(std430, binding = 2) readonly  buffer BufIn { float qkv[]; };

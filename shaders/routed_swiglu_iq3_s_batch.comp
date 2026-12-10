@@ -3,20 +3,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
-// Expert-grouped IQ3_S SwiGLU for prefill: Dispatch (ceil(M/32), n_slots, ceil(B/32)).
-// One workgroup = 32 rows x one 32-token chunk of one cached expert (chunks are grid-parallel).
-// Thread lid owns half of ONE weight row: row m0 + lid/4 of gate (lid&1 == 0) or up (lid&1 == 1),
-// 32-k sub-blocks with parity (lid>>1)&1 (split-K halves the serial chain; merged by subgroupShuffleXor(.., 2)).
-// It dequantizes its own row straight into registers (no weight LDS tile, no weight barrier)
-// and applies each decoded 8-weight group to all tokens of the chunk, reading X from LDS
-// (same address across lanes -> broadcast). Dequant was ~90% of the old kernel's time.
-// int8 path: X is int8 per (token, 32-k block) + fp32 scale (llama.cpp q8_1-style); signed IQ3_S grid bytes hit dotPacked4x8EXT (4 MACs, no float dequant).
-// SwiGLU pairs gate/up via subgroupShuffleXor(.., 1).
-// Token lists and int8 X come from the moe_prep_q8 prepass (binding 1), computed once per batch.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
-layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };   // see moe_prep_q8.comp
+layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };
 layout(std430, binding = 3) writeonly buffer BufY    { float y[]; };
 
 layout(push_constant) uniform PC {
@@ -25,7 +15,6 @@ layout(push_constant) uniform PC {
 
 #include "iq3s_grid.glsl"
 uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
-// 32-bit read at a 2-byte-aligned byte offset (IQ3_S blocks are 110 B, so bo & 3 is 0 or 2)
 uint ld32(uint bo) {
     uint i = bo >> 2u;
     return ((bo & 3u) == 0u) ? w[i] : ((w[i] >> 16u) | (w[i + 1u] << 16u));
@@ -36,8 +25,8 @@ uint ld32(uint bo) {
 
 shared uint s_bt[TN];
 shared uint s_k[TN];
-shared uvec4 sXq[(KS / 4u) * 8u];  // [kgroup4 * 8 + token / 4]: 4 consecutive k packed int8, one uint per token
-shared vec4  sXd[(KS / 32u) * 8u]; // [kblock32 * 8 + token / 4]: per-token int8 scale
+shared uvec4 sXq[(KS / 4u) * 8u];
+shared vec4  sXd[(KS / 32u) * 8u];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -45,15 +34,15 @@ void main() {
     uint n0 = gl_WorkGroupID.z * TN;
 
     uint cnt = moe[slot];
-    if (cnt <= n0) return;   // uniform
+    if (cnt <= n0) return;
     uint tn = min(TN, cnt - n0);
     if (lid < tn) { uint e = moe[256u + slot * pc.B + n0 + lid]; s_bt[lid] = e >> 3u; s_k[lid] = e & 7u; }
     barrier();
     uint xq_off = 256u + 512u * pc.B;
     uint xd_off = xq_off + pc.B * (pc.K >> 2u);
 
-    uint mat = lid & 1u;                       // 0 = gate, 1 = up
-    uint kh  = (lid >> 1u) & 1u;               // split-K half
+    uint mat = lid & 1u;
+    uint kh  = (lid >> 1u) & 1u;
     uint row = gl_WorkGroupID.x * 32u + (lid >> 2u);
     bool row_ok = row < pc.M;
     uint nb = pc.K >> 8u;
@@ -63,9 +52,6 @@ void main() {
     [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] = vec4(0.0);
 
     for (uint kk0 = 0u; kk0 < pc.K; kk0 += KS) {
-        // X tile: thread lid loads k = kk0 + lid (KS == workgroup size) for the tn real tokens only,
-        // 4 independent loads per vec4 store. Components past tn are never written out.
-        // X tile: KS/4 packed k-groups x tn tokens (int8) + KS/32 scales per token
         for (uint i = lid; i < (KS / 4u) * tn; i += 128u) {
             uint t = i / (KS / 4u), kg = i - t * (KS / 4u);
             uint v = moe[xq_off + s_bt[t] * (pc.K >> 2u) + (kk0 >> 2u) + kg];
@@ -89,7 +75,6 @@ void main() {
             uint sg4 = ld32(bo + 74u + sub * 4u);
             uint q0  = ld32(bo + 2u + sub * 8u);
             uint q1  = ld32(bo + 6u + sub * 8u);
-            // signed int8 weights: bytes with sign bit set become -g ((g ^ 0xFF) + 1; g <= 15, no carry)
             uint wq[8];
             [[unroll]] for (uint l = 0u; l < 4u; ++l) {
                 uint qw = ((l < 2u) ? q0 : q1) >> (16u * (l & 1u));
@@ -117,7 +102,6 @@ void main() {
         barrier();
     }
 
-    // Merge split-K halves, then SwiGLU: lane with mat 0 holds gate, its xor-1 partner holds up.
     [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] += subgroupShuffleXor(acc[t4], 2u);
     [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
         vec4 up = subgroupShuffleXor(acc[t4], 1u);

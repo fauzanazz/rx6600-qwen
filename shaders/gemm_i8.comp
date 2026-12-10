@@ -2,15 +2,6 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
-// Int8 tiled batch GEMM: quantized weights x int8 activations (quant_x_q8).
-// Build with one of -DFMT_Q8_0 / -DFMT_Q4_K / -DFMT_IQ3_S, optionally -DSWIGLU.
-// Engine loads: gemm_i8_{q8_0,q4_k,iq3_s}.spv (plain) and swiglu_i8_{q8_0,q4_k}.spv (-DSWIGLU).
-//   plain : Dispatch (ceil(M/64), ceil(B/64), 1); bindings w, xq, y.          Tile = 64 rows x 64 tokens.
-//   SWIGLU: Dispatch (ceil(M/32), ceil(B/64), 1); bindings wg, wu, xq, y.     Tile = 32 gate + 32 up rows x 64 tokens,
-//           y = silu(gate) * up.
-// 256 threads; thread owns rows ty+16i and tokens tx+16j (bank-conflict-free). One 64-k step (two 32-blocks h) per
-// iteration. Each loader turns a 32-k block of one row into 8 int8x4 words in the quant_x_q8 order (per 8-group:
-// even k, then odd k) plus (dw, mw):  y += dw * dx * dot(qw, qx) + mw * dx * sum(qx).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 #ifdef SWIGLU
@@ -31,10 +22,8 @@ layout(push_constant) uniform PC {
 } pc;
 
 #define RD8(BUF, bo)  ((BUF[(bo) >> 2u] >> (((bo) & 3u) * 8u)) & 0xFFu)
-// 32-bit read at a 2-byte-aligned byte offset
 #define LD32(BUF, bo) ((((bo) & 3u) == 0u) ? BUF[(bo) >> 2u] : ((BUF[(bo) >> 2u] >> 16u) | (BUF[((bo) >> 2u) + 1u] << 16u)))
 
-// natural-order words A = k0..3, B = k4..7  ->  (k0,k2,k4,k6), (k1,k3,k5,k7)
 uvec2 perm(uint A, uint B) {
     return uvec2((A & 0xFFu) | ((A >> 8u) & 0xFF00u) | ((B & 0xFFu) << 16u) | ((B << 8u) & 0xFF000000u),
                  ((A >> 8u) & 0xFFu) | ((A >> 16u) & 0xFF00u) | ((B << 8u) & 0xFF0000u) | (B & 0xFF000000u));
@@ -44,7 +33,6 @@ uvec2 perm(uint A, uint B) {
 #include "iq3s_grid.glsl"
 #endif
 
-// LOADER(name, BUF): row, kb = 32-block index, g = 8-group (0..3) -> (even word, odd word); sc = (dw, mw)
 #if defined(FMT_Q8_0)
 #define LOADER(NAME, BUF) \
 uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
@@ -97,10 +85,10 @@ LOADER(load_u, wu)
 LOADER(load_w, w)
 #endif
 
-shared uvec4 sW[64][4];   // [h*2 + {0,1}]: 8 int8x4 words per row per 32-block h
-shared vec4  sWd[64];     // (dw, mw) for h0, then h1
-shared uvec4 sX[64][5];   // [h*2 + {0,1}], [4] = padding: row stride 20 words -> conflict-free b128 reads
-shared vec4  sXd[64];     // (d, d*sum q) for h0, then h1
+shared uvec4 sW[64][4];
+shared vec4  sWd[64];
+shared uvec4 sX[64][5];
+shared vec4  sXd[64];
 
 void main() {
     uint tx = gl_LocalInvocationID.x;
@@ -113,7 +101,7 @@ void main() {
     float acc[4][4];
     [[unroll]] for (uint i = 0u; i < 4u; ++i) [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
 
-    uint ml = lid >> 2u;   // tile row 0..63 (SWIGLU: 0..31 gate, 32..63 up)
+    uint ml = lid >> 2u;
     uint g  = lid & 3u;
 #ifdef SWIGLU
     uint grow = m0 + (ml & 31u);
@@ -122,7 +110,6 @@ void main() {
 #endif
 
     for (uint ib = 0u; ib < (nb32 >> 1u); ++ib) {
-        // 1. W tile: 64 rows x 64 k; each thread decodes one 8-group of both 32-blocks
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
             uvec2 q = uvec2(0u); vec2 sc = vec2(0.0);
             if (grow < pc.M) {
@@ -137,7 +124,6 @@ void main() {
             if (g == 0u) { if (h == 0u) sWd[ml].xy = sc; else sWd[ml].zw = sc; }
         }
 
-        // 2. X tile: 64 tokens x 16 words (two 32-blocks are contiguous), 4 per thread (coalesced)
         [[unroll]] for (uint e = 0u; e < 4u; ++e) {
             uint idx = lid + e * 256u;
             uint t = idx >> 4u, wi = idx & 15u;
@@ -151,7 +137,6 @@ void main() {
         }
         barrier();
 
-        // 3. 4x4 outputs, 8 dot4 per 32-block
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
             uvec4 xa[4], xb[4]; vec2 xd[4];
             [[unroll]] for (uint j = 0u; j < 4u; ++j) {
@@ -175,7 +160,6 @@ void main() {
     }
 
 #ifdef SWIGLU
-    // acc[0..1] = gate rows ty, ty+16; acc[2..3] = up rows of the same output rows
     [[unroll]] for (uint i = 0u; i < 2u; ++i) {
         uint r = m0 + ty + 16u * i;
         if (r >= pc.M) continue;

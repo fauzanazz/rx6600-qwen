@@ -24,7 +24,7 @@ namespace q35 {
 
 struct ToolCall {
     std::string name;
-    std::string arguments; // JSON object string (or empty)
+    std::string arguments;
 };
 
 struct ChatMessage {
@@ -36,11 +36,11 @@ struct ChatMessage {
 struct ChatRequest {
     std::string model = "qwen3.5-35b-a3b";
     std::vector<ChatMessage> messages;
-    std::vector<std::string> tools_json; // raw JSON per tool definition
+    std::vector<std::string> tools_json;
     int max_tokens = 1024;
     float temperature = 0.0f;
     float top_p = 0.95f;
-    float repeat_penalty = 1.0f; // llama.cpp default: off (a fixed 1.12 broke grammar on common words)
+    float repeat_penalty = 1.0f;
     bool stream = false;
 };
 
@@ -69,7 +69,6 @@ inline std::string json_escape(const std::string& s) {
     return out;
 }
 
-// Minimal recursive-descent JSON parser for OpenAI /v1/chat/completions payloads
 struct MiniJson {
     const std::string& s;
     size_t i = 0;
@@ -311,7 +310,6 @@ inline int32_t sample_token(const std::vector<float>& logits, float temperature,
             if (logits[i] > logits[best]) best = (int32_t)i;
         return best;
     }
-    // Top-k=64 + top-p sampling
     constexpr size_t K = 64;
     std::vector<std::pair<float, int32_t>> cand;
     cand.reserve(logits.size());
@@ -346,7 +344,6 @@ inline int32_t sample_token(const std::vector<float>& logits, float temperature,
     return cand[0].second;
 }
 
-// Parse a JSON object string into ordered key/value fields (values keep raw JSON for non-strings)
 struct ArgField { std::string key, raw, str; bool is_string = false; };
 inline std::vector<ArgField> parse_args_object(const std::string& js) {
     std::vector<ArgField> out;
@@ -375,8 +372,6 @@ inline std::string trim_copy(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// Re-serialize client JSON like the chat template's `tojson` (Python json.dumps, ensure_ascii=False):
-// ", " / ": " separators, literal UTF-8 instead of \uXXXX, key order and number text kept.
 inline std::string tojson_normalize(const std::string& raw) {
     std::string o;
     o.reserve(raw.size() + raw.size() / 8);
@@ -425,7 +420,6 @@ inline std::string tojson_normalize(const std::string& raw) {
     return o;
 }
 
-// Renders assistant tool_calls history back to Qwen3.5 XML format (per tokenizer.chat_template)
 inline std::string render_tool_calls_xml(const std::vector<ToolCall>& calls, bool has_content) {
     std::string x;
     for (size_t k = 0; k < calls.size(); ++k) {
@@ -434,7 +428,6 @@ inline std::string render_tool_calls_xml(const std::vector<ToolCall>& calls, boo
         x += "<function=" + calls[k].name + ">\n";
         for (const auto& f : parse_args_object(calls[k].arguments)) {
             x += "<parameter=" + f.key + ">\n";
-            // template: mappings/sequences -> tojson, scalars -> Python str()
             if (f.is_string) x += f.str;
             else if (f.raw == "true") x += "True";
             else if (f.raw == "false") x += "False";
@@ -489,7 +482,6 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
         if (sys_end_pos) *sys_end_pos = out.size();
         if (has_sysmsg) start_idx = 1;
     }
-    // last real user query (not a wrapped tool response): reasoning is kept only for assistant turns after it
     size_t last_query = SIZE_MAX;
     for (size_t mi = msgs.size(); mi-- > 0;) {
         if (msgs[mi].role != "user") continue;
@@ -501,7 +493,6 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
         const auto& m = msgs[mi];
         if (m.role == "system") continue;
         if (m.role == "tool") {
-            // consecutive tool results merge into one user block (per chat_template)
             out.push_back(IM_START);
             std::string blk = "user";
             size_t j = mi;
@@ -520,7 +511,6 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
         std::string content = trim_copy(m.content);
         std::string txt;
         if (m.role == "assistant") {
-            // split "<think>reasoning</think>content" like the template does
             std::string reasoning;
             size_t te = content.find("</think>");
             if (te != std::string::npos) {
@@ -543,11 +533,10 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
         append_text("\n");
     }
     out.push_back(IM_START);
-    append_text("assistant\n<think>\n"); // generation prompt, thinking enabled (template default)
+    append_text("assistant\n<think>\n");
     return out;
 }
 
-// Parse <tool_call><function=name><parameter=k>v</parameter>...</function></tool_call> blocks from generated text
 struct ParsedCall { std::string name, args; };
 inline std::vector<ParsedCall> parse_tool_calls_xml(const std::string& text, size_t* first_pos = nullptr) {
     std::vector<ParsedCall> out;
@@ -564,16 +553,12 @@ inline std::vector<ParsedCall> parse_tool_calls_xml(const std::string& text, siz
         pc.name = text.substr(fn + 10, name_end - (fn + 10));
         std::string args = "{";
         bool firstarg = true;
-        // scan the function body for parameters in both formats the model emits:
-        //   <parameter=key>\nvalue\n</parameter>   (trained format)
-        //   <key>value</key>                       (bare-tag variant)
         size_t fend = text.find("</function>", name_end);
         size_t iscan_end = (fend == std::string::npos) ? text.size() : fend;
         size_t p = name_end + 1;
         auto emit_arg = [&](const std::string& key, const std::string& valraw) {
             std::string val = valraw;
             while (!val.empty() && val.back() == '\n') val.pop_back();
-            // typed values (object/array/number/bool/null) are emitted as raw JSON, strings get quoted
             std::string t2 = trim_copy(val);
             bool raw_json = false;
             if (!t2.empty() && t2[0] != '"') {
@@ -636,7 +621,7 @@ struct PrefixCache {
     void save_ckpt(Qwen35Engine& eng, uint32_t pos) {
         if (!eng.has_prefix_cache_support() || pos == 0) return;
         if (!ckpts.empty() && ckpts.back().pos == pos) return;
-        if (ckpts.size() >= MAX_CKPTS) ckpts.erase(ckpts.begin() + 1); // keep ckpts[0] (system prompt) + recent
+        if (ckpts.size() >= MAX_CKPTS) ckpts.erase(ckpts.begin() + 1);
         Ckpt c; c.pos = pos;
         eng.save_recurrent_state(c.state);
         ckpts.push_back(std::move(c));
@@ -725,7 +710,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
         DWORD rcv_to = 5000, snd_to = 30000;
         setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rcv_to, sizeof(rcv_to));
         setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, (const char*)&snd_to, sizeof(snd_to));
-        // Read HTTP headers + Content-Length body
         std::string raw;
         char buf[8192];
         size_t header_end = std::string::npos;
@@ -738,7 +722,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                 header_end = raw.find("\r\n\r\n");
                 if (header_end != std::string::npos) {
                     std::string hdrs = raw.substr(0, header_end);
-                    // Case-insensitive search for content-length
                     std::string low = hdrs;
                     for (auto& c : low) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
                     size_t clp = low.find("content-length:");
@@ -798,7 +781,7 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
             size_t sys_end_pos = 0;
             auto prompt_tokens = build_qwen35_chat_tokens(eng.gguf, req.messages, req.tools_json, &sys_end_pos);
             double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
-            if (const char* dp = getenv("QWENVK_DUMP_PROMPT")) { // debug: compare prompt ids with a reference tokenizer
+            if (const char* dp = getenv("QWENVK_DUMP_PROMPT")) {
                 if (FILE* f = fopen(dp, "wb")) { fwrite(prompt_tokens.data(), sizeof(int32_t), prompt_tokens.size(), f); fclose(f); }
             }
             if (prompt_tokens.size() >= eng.max_ctx) {
@@ -813,7 +796,7 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
             auto t0 = std::chrono::steady_clock::now();
             uint32_t cached_toks = pcache.prefill(eng, prompt_tokens, logits, sys_end_pos);
             double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (const char* dp = getenv("QWENVK_DUMP_LOGITS")) { // debug: compare prefill logits between paths
+            if (const char* dp = getenv("QWENVK_DUMP_LOGITS")) {
                 if (FILE* f = fopen(dp, "wb")) { fwrite(logits.data(), sizeof(float), logits.size(), f); fclose(f); }
             }
             if (req.stream) {
@@ -823,7 +806,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                     "Cache-Control: no-cache\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n");
-                // Initial role delta; the "<think>\n" opener lives in the prompt, so echo it to keep the client text whole
                 std::string init_chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                     std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
                     "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<think>\\n\"},\"finish_reason\":null}]}\n\n";
@@ -862,7 +844,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                 } else {
                     full_text += piece;
                     if (req.stream) {
-                        // hold back any suffix that could still become "<tool_call>" so raw XML never leaks
                         static const std::string TAG = "<tool_call>";
                         size_t safe = full_text.size();
                         for (size_t p = flushed; p < full_text.size(); ++p) {
@@ -892,7 +873,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
             if (pcache.cached_tokens.size() > prompt_tokens.size()) {
                 pcache.save_ckpt(eng, (uint32_t)pcache.cached_tokens.size());
             }
-            // Parse Qwen3.5 <tool_call> XML into OpenAI tool_calls (content = text before the first call)
             size_t first_tc = std::string::npos;
             std::vector<ParsedCall> calls;
             if (!full_text.empty()) calls = parse_tool_calls_xml(full_text, &first_tc);
@@ -917,7 +897,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
             fflush(stdout);
             if (req.stream) {
                 if (has_tools) {
-                    // flush any held-back content that precedes the first tool call, then emit structured tool_calls
                     if (content_end > flushed) {
                         std::string out_piece = full_text.substr(flushed, content_end - flushed);
                         if (!out_piece.empty()) {
@@ -969,4 +948,4 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
 #endif
 }
 
-} // namespace q35
+}

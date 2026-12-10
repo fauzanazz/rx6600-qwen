@@ -1,10 +1,5 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
-// Quantizes the routed SwiGLU output (mid_exp, rows bt*8+k of length I) to int8 per 32-k block
-// for the int8 down kernels. Dispatch (B * 8, 1, 1), 128 threads; each thread packs 4 consecutive k.
-// Writes into the moe scratch after the moe_prep_q8 regions (uint offsets):
-//   A0 = 256 + 512*B + B*H/4 + B*H/32
-//   aq[B*8*I/4] at A0 | ad[B*8*I/32] (f32 scale) | as[B*8*I/32] (f32 scale * sum(q), for Q4_K mins)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufAct { float act[]; };
@@ -17,7 +12,7 @@ void main() {
     uint a0 = 256u + 512u * pc.B + pc.B * (pc.H >> 2u) + pc.B * (pc.H >> 5u);
     uint ad_off = a0 + pc.B * 8u * (pc.I >> 2u);
     uint as_off = ad_off + pc.B * 8u * (pc.I >> 5u);
-    for (uint g = gl_LocalInvocationID.x; g < (pc.I >> 2u); g += 128u) {   // uniform trip count
+    for (uint g = gl_LocalInvocationID.x; g < (pc.I >> 2u); g += 128u) {
         uint b = row * pc.I + g * 4u;
         vec4 v = vec4(act[b], act[b + 1u], act[b + 2u], act[b + 3u]);
         vec4 a = abs(v);

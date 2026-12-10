@@ -2,7 +2,6 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_GOOGLE_include_directive : require
 
-// Dispatch: (M=2048, 1, 1) -> loops k=0..K_use-1 and accumulates weighted IQ3_S down_proj straight into y[row]!
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };

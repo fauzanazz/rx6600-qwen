@@ -1,9 +1,5 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// GDN prefill pass 1 (token-parallel): Dispatch (16, B, 1), one workgroup per (k-head, token).
-// In place on the conv output: q -> q / |q| / sqrt(128), k -> k / |k|,
-// alpha (ab_off + vh) -> decay = exp(A * softplus(alpha + dt_bias)), beta (ab_off + 32 + vh) -> sigmoid(beta),
-// for v-heads vh = kh and kh + 16 (vh & 15 == kh). The scan pass then needs no cross-column reductions.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0)           buffer BufIn  { float inp[]; };

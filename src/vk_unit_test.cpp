@@ -24,12 +24,10 @@ static bool test_type(VkBackend& vk, GgmlType t, uint32_t M, uint32_t K) {
     size_t row_bytes = (K / bs) * bbytes;
     std::vector<uint8_t> w(M * row_bytes);
 
-    // Fill deterministic valid blocks
     uint32_t rng = 1234567u + (uint32_t)t * 97u;
     auto next_u8 = [&]() -> uint8_t { rng = rng * 1664525u + 1013904223u; return (uint8_t)(rng >> 24); };
     for (auto& b : w) b = next_u8();
 
-    // Ensure valid finite fp16 scales in every block
     uint16_t h1 = fp32_to_fp16(0.05f), h2 = fp32_to_fp16(0.02f);
     for (uint32_t r = 0; r < M; ++r) {
         uint8_t* rp = w.data() + r * row_bytes;

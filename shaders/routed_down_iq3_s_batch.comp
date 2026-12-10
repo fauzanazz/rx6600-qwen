@@ -3,15 +3,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-// Expert-grouped IQ3_S down proj for prefill: Dispatch (ceil(M/64), n_slots, ceil(B/32)).
-// One workgroup = 64 output rows x one 32-token chunk of one cached expert; thread lid owns row m0 + lid/2,
-// 32-k sub-blocks with parity lid&1 (split-K, merged by subgroupShuffleXor(.., 1)),
-// decodes it straight into signed int8 registers and runs dotPacked4x8EXT against int8 activations
-// (moe_quant_act) staged in LDS. Token lists / route weights / int8 activations: moe scratch (binding 1).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
-layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };   // see moe_prep_q8.comp, moe_quant_act.comp
+layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };
 layout(std430, binding = 3) writeonly buffer BufOut  { float outv[]; };
 
 layout(push_constant) uniform PC {
@@ -20,7 +15,6 @@ layout(push_constant) uniform PC {
 
 #include "iq3s_grid.glsl"
 uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
-// 32-bit read at a 2-byte-aligned byte offset (IQ3_S blocks are 110 B, so bo & 3 is 0 or 2)
 uint ld32(uint bo) {
     uint i = bo >> 2u;
     return ((bo & 3u) == 0u) ? w[i] : ((w[i] >> 16u) | (w[i + 1u] << 16u));
@@ -29,10 +23,10 @@ uint ld32(uint bo) {
 #define TN 32u
 #define KS 256u
 
-shared uint  s_row[TN];   // activation row bt*8+k
+shared uint  s_row[TN];
 shared float s_wk[TN];
-shared uvec4 sXq[(KS / 4u) * 8u];  // [kgroup4 * 8 + token / 4]
-shared vec4  sXd[(KS / 32u) * 8u]; // [kblock32 * 8 + token / 4]
+shared uvec4 sXq[(KS / 4u) * 8u];
+shared vec4  sXd[(KS / 32u) * 8u];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -40,7 +34,7 @@ void main() {
     uint n0 = gl_WorkGroupID.z * TN;
 
     uint cnt = moe[slot];
-    if (cnt <= n0) return;   // uniform
+    if (cnt <= n0) return;
     uint tn = min(TN, cnt - n0);
     if (lid < tn) {
         s_row[lid] = moe[256u + slot * pc.B + n0 + lid];
@@ -51,7 +45,7 @@ void main() {
     uint a0 = 256u + 512u * pc.B + pc.B * (H >> 2u) + pc.B * (H >> 5u);
     uint ad_off = a0 + pc.B * 8u * (I >> 2u);
 
-    uint kh  = lid & 1u;   // split-K half
+    uint kh  = lid & 1u;
     uint row = gl_WorkGroupID.x * 64u + (lid >> 1u);
     bool row_ok = row < pc.M;
     uint nb = pc.K >> 8u;
@@ -83,7 +77,6 @@ void main() {
             uint sg4 = ld32(bo + 74u + sub * 4u);
             uint q0  = ld32(bo + 2u + sub * 8u);
             uint q1  = ld32(bo + 6u + sub * 8u);
-            // signed int8 weights: bytes with sign bit set become -g ((g ^ 0xFF) + 1; g <= 15, no carry)
             uint wq[8];
             [[unroll]] for (uint l = 0u; l < 4u; ++l) {
                 uint qw = ((l < 2u) ? q0 : q1) >> (16u * (l & 1u));

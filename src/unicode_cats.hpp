@@ -1,5 +1,3 @@
-// Generated from Python 3.12.3 unicodedata (Unicode 15.0.0): run start code point + flags.
-// Flags: 1 = \p{L}, 2 = \p{M}, 4 = \p{N}, 8 = \s (str.isspace). A run lasts until the next start.
 #pragma once
 #include <cstdint>
 namespace q35 {
@@ -198,4 +196,4 @@ inline constexpr UcRun kUcRuns[] = {
     {0x1FBFA,0},{0x20000,1},{0x2A6E0,0},{0x2A700,1},{0x2B73A,0},{0x2B740,1},{0x2B81E,0},{0x2B820,1},{0x2CEA2,0},{0x2CEB0,1},
     {0x2EBE1,0},{0x2F800,1},{0x2FA1E,0},{0x30000,1},{0x3134B,0},{0x31350,1},{0x323B0,0},{0xE0100,2},{0xE01F0,0},
 };
-} // namespace q35
+}

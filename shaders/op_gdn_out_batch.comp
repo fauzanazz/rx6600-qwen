@@ -1,7 +1,5 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// GDN prefill pass 3 (token-parallel): Dispatch (32, B, 1), one workgroup per (v-head, token).
-// Gated RMSNorm of the raw scan output in place: out = zn * rmsnorm(o) * silu(z).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufIn  { float inp[]; };

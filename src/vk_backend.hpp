@@ -39,7 +39,7 @@ struct VkBuf {
 struct MatvecPC {
     uint32_t M;
     uint32_t K;
-    uint32_t w_off; // bytes for quantized, u32 elements for F32
+    uint32_t w_off;
     float scale;
     uint32_t add_mode;
 };
@@ -114,8 +114,6 @@ struct VkBackend {
     PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
     PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2 = nullptr;
-    // Device-uncached host memory (VK_AMD_device_coherent_memory) + memory-model atomics at device
-    // scope: shaders and the host can hand data back and forth inside one submit (hybrid MoE decode).
     bool has_host_sync = false;
     bool has_sg32 = false;
 
@@ -152,7 +150,6 @@ struct VkBackend {
     VkDeviceSize vram_allocated = 0;
     VkDeviceSize vram_limit_bytes = 6500ULL * 1024 * 1024;
     double total_gpu_ms = 0.0;
-    // [PROF] per-dispatch timestamp instrumentation (slots 2..4095, whole-batch uses 0..1)
     uint32_t prof_slot = 2;
     std::vector<VkPipeline> prof_pipes;
     std::unordered_map<VkPipeline, double> prof_ms;
@@ -275,7 +272,6 @@ struct VkBackend {
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
 
-        // int8 dot products (dotPacked4x8EXT) for the quantized-activation MoE kernels
         uint32_t ext_cnt = 0;
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr);
         std::vector<VkExtensionProperties> exts(ext_cnt);
@@ -300,7 +296,7 @@ struct VkBackend {
             VkPhysicalDeviceFeatures2 f2{};
             f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             f2.pNext = &vmm;
-            vkGetPhysicalDeviceFeatures2(phys, &f2);  // fills vmm + cohf; enabling every supported bit is valid
+            vkGetPhysicalDeviceFeatures2(phys, &f2);
             has_host_sync = cohf.deviceCoherentMemory && vmm.vulkanMemoryModel && vmm.vulkanMemoryModelDeviceScope;
         }
         if (has_host_sync) {
@@ -339,7 +335,6 @@ struct VkBackend {
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, queue_family, 0, &queue);
 
-        // Descriptor set layout: 3 storage buffers (W, X, Y)
         VkDescriptorSetLayoutBinding binds[3]{};
         for (uint32_t i = 0; i < 3; ++i) {
             binds[i].binding = i;
@@ -365,7 +360,6 @@ struct VkBackend {
         plci.pPushConstantRanges = &pcr;
         VK_CHECK(vkCreatePipelineLayout(device, &plci, nullptr, &pipe_layout));
 
-        // Fused SwiGLU descriptor set layout: 4 storage buffers (Wg, Wu, X, Y)
         VkDescriptorSetLayoutBinding fbinds[4]{};
         for (uint32_t i = 0; i < 4; ++i) {
             fbinds[i].binding = i;
@@ -443,7 +437,6 @@ struct VkBackend {
         qpci.queryCount = 4096;
         VK_CHECK(vkCreateQueryPool(device, &qpci, nullptr, &query_pool));
 
-        // Load all 6 matvec + 2 fused SwiGLU SPIR-V compute pipelines
         load_pipeline((uint32_t)GgmlType::F32,   shader_dir + "/matvec_f32.spv");
         load_pipeline((uint32_t)GgmlType::Q8_0,  shader_dir + "/matvec_q8_0.spv");
         load_pipeline((uint32_t)GgmlType::Q4_K,  shader_dir + "/matvec_q4_k.spv");
@@ -470,7 +463,6 @@ struct VkBackend {
         try_op("routed_down_iq3_s", true);
         try_op("matvec_q4_fast", false);
         try_op("op_argmax", false);
-        // Batched prefill GEMM & stateful op pipelines (B <= 32)
         try_op("gemm_q4_i8", false);
         try_op("quant_x_q8", false);
         try_op("gemm_i8_q8_0", false);
@@ -498,7 +490,6 @@ struct VkBackend {
         try_op("routed_down_q4_k_batch", true);
         try_op("routed_down_iq3_s_batch", true);
         try_op("op_reduce_routed", false);
-        // Allocate 64 MiB host staging buffer + BAR DEVICE_LOCAL buf_x + HOST_CACHED buf_y + DEVICE_LOCAL buf_mid
         auto try_create = [&](VkDeviceSize sz, VkBufferUsageFlags usage, VkMemoryPropertyFlags pref, VkMemoryPropertyFlags fallback, bool count) {
             try { return create_buffer(sz, usage, pref, count); }
             catch (...) { return create_buffer(sz, usage, fallback, count); }
@@ -657,7 +648,6 @@ struct VkBackend {
     }
 
 
-    // Run y = scale * W * x (or y += ...) on GPU for any supported GGML type
     void matvec(GgmlType type, const VkBuf& w_buf, uint32_t w_off_bytes,
                 const float* x, float* y, uint32_t M, uint32_t K,
                 float scale = 1.0f, bool add = false) {
@@ -921,8 +911,7 @@ struct VkBackend {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &ds, 0, nullptr);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size, pc);
         if (prof_active && prof_slot + 2 <= 4096u) {
-            cmd_barrier();  // serialize in profile mode so concurrent dispatches don't inflate each other's time
-            // COMPUTE_SHADER stage (not TOP_OF_PIPE): the barrier's dst scope orders it after prior dispatches.
+            cmd_barrier();
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, query_pool, prof_slot);
             vkCmdDispatch(cmd, gx, gy, gz);
             vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query_pool, prof_slot + 1u);
@@ -1003,4 +992,4 @@ private:
     }
 };
 
-} // namespace q35
+}

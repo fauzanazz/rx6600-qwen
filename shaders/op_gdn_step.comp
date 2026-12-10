@@ -1,14 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-// 32 workgroups (1 per V-head), 128 threads (1 per dv column -> 100% coalesced!)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-// Binding 0: conv_out [Q(2048), K(2048), V(4096)] + z(4096) at z_off
-// Binding 1: ssm_state (32 * 128 * 128) at st_off
-// Binding 2: layer_misc (ssm_a[32], ssm_dt_bias[32], ssm_norm[128], ssm_alpha[32*2048], ssm_beta[32*2048]) + x_norm in Binding 3
-// Binding 3: x_norm (2048) -> wait, we pass core_out in Binding 3 and compute alpha/beta via tiny matvec into conv_out tail!
-// Even cleaner: Binding 0 = scratch_in (conv_out[8192] | z[4096] | alpha[32] | beta[32]), Binding 1 = ssm_state, Binding 2 = ssm_params (a[32], dt[32], norm[128]), Binding 3 = core_out[4096]
 layout(std430, binding = 0) readonly  buffer BufIn  { float inp[]; };
 layout(std430, binding = 1)           buffer BufSt  { float st[]; };
 layout(std430, binding = 2) readonly  buffer BufPar { float par[]; };
@@ -16,9 +10,9 @@ layout(std430, binding = 3) writeonly buffer BufOut { float outv[]; };
 
 layout(push_constant) uniform PC {
     uint st_off;
-    uint par_off; // offset into par: [a(32), dt_bias(32), ssm_norm(128)]
+    uint par_off;
     uint z_off;
-    uint ab_off;  // offset into inp: [alpha(32), beta_raw(32)]
+    uint ab_off;
     float rms_eps;
     uint ssm_a_neg_exp;
 } pc;
@@ -28,11 +22,10 @@ shared float sk[128];
 shared float sh[8];
 
 void main() {
-    uint vh = gl_WorkGroupID.x;  // 0..31
-    uint j  = gl_LocalInvocationID.x; // 0..127
-    uint kh = vh & 15u;          // vh % 16 (modulo head mapping!)
+    uint vh = gl_WorkGroupID.x;
+    uint j  = gl_LocalInvocationID.x;
+    uint kh = vh & 15u;
 
-    // Load Q[kh] and K[kh] and L2-normalize cooperatively
     float qv = inp[kh * 128u + j];
     float kv = inp[2048u + kh * 128u + j];
 
@@ -80,7 +73,6 @@ void main() {
         oh += sv * sq[i];
     }
 
-    // RMSNormGated: ssm_norm[j] * (oh / sqrt(mean(oh^2) + eps)) * silu(z[vh, j])
     float o2 = subgroupAdd(oh * oh);
     if (subgroupElect()) sh[gl_SubgroupID] = o2;
     barrier();

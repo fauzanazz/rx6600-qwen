@@ -1,6 +1,4 @@
 #version 460
-// Batched causal depthwise conv1d + SiLU over B tokens in 1 dispatch!
-// Keeps v0, v1, v2 in registers across all B tokens -> 1 global state read + 1 global state write.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly  buffer BufW   { float cw[]; };
@@ -13,8 +11,8 @@ layout(push_constant) uniform PC {
     uint w_off;
     uint st_off;
     uint B;
-    uint in_stride;  // floats per token in qkv (16384)
-    uint out_stride; // floats per token in outv (16384)
+    uint in_stride;
+    uint out_stride;
 } pc;
 
 void main() {

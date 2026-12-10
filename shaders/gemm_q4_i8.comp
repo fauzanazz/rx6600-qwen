@@ -1,10 +1,6 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
-// Int8 tiled GEMM for 4.5-bpw Q4_64 weights x int8 activations (quant_x_q8): Dispatch (ceil(M/64), ceil(B/64), 1).
-// 256 threads, 64 rows x 64 tokens per workgroup; thread owns rows ty+16i and tokens tx+16j (bank-conflict-free).
-// Weight nibbles n (0..15, value n-8) go into int8 lanes as-is: lo word = even k, hi word = odd k of each 8-group,
-// the X quantizer packs the same order. Per 32-block: y += dw * (dx * dot(n, q) - 8 * dx * sum(q)).
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
@@ -15,11 +11,10 @@ layout(push_constant) uniform PC {
     uint M, K, B, y_stride, x_stride, add_mode, w_off_u32, ds_off;
 } pc;
 
-// One Q4_64 block (64 k = two 32-k halves h) per iteration.
-shared uvec4 sW[64][4];   // [h*2 + {0,1}]: 8 int8x4 words per row per half
-shared vec2  sWd[64];     // (d_h0, d_h1)
-shared uvec4 sX[64][5];   // [h*2 + {0,1}], [4] = padding: row stride 20 words -> conflict-free b128 reads
-shared vec4  sXd[64];     // (d, d*sum q) for h0, then h1
+shared uvec4 sW[64][4];
+shared vec2  sWd[64];
+shared uvec4 sX[64][5];
+shared vec4  sXd[64];
 
 void main() {
     uint tx = gl_LocalInvocationID.x;
@@ -27,8 +22,8 @@ void main() {
     uint lid = ty * 16u + tx;
     uint m0 = gl_WorkGroupID.x * 64u;
     uint n0 = gl_WorkGroupID.y * 64u;
-    uint nb = pc.K >> 6u;    // Q4_64 blocks per row
-    uint nb32 = pc.K >> 5u;  // activation blocks per row (2 per Q4_64 block)
+    uint nb = pc.K >> 6u;
+    uint nb32 = pc.K >> 5u;
 
     float acc[4][4];
     [[unroll]] for (uint i = 0u; i < 4u; ++i) [[unroll]] for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
@@ -38,7 +33,6 @@ void main() {
     uint grow = m0 + ml;
 
     for (uint ib = 0u; ib < nb; ++ib) {
-        // 1. W tile: 64 rows x 64 k, two uints (8 nibbles each, one per half) per thread
         uint qw0 = 0u, qw1 = 0u;
         if (grow < pc.M) {
             uint bo = pc.w_off_u32 + (grow * nb + ib) * 9u;
@@ -46,12 +40,11 @@ void main() {
             qw1 = w[bo + 5u + g];
             if (g == 0u) sWd[ml] = unpackHalf2x16(w[bo]);
         } else if (g == 0u) sWd[ml] = vec2(0.0);
-        sW[ml][g >> 1u][(g & 1u) * 2u]           = qw0 & 0x0F0F0F0Fu;          // even k
-        sW[ml][g >> 1u][(g & 1u) * 2u + 1u]      = (qw0 >> 4u) & 0x0F0F0F0Fu;  // odd k
+        sW[ml][g >> 1u][(g & 1u) * 2u]           = qw0 & 0x0F0F0F0Fu;
+        sW[ml][g >> 1u][(g & 1u) * 2u + 1u]      = (qw0 >> 4u) & 0x0F0F0F0Fu;
         sW[ml][2u + (g >> 1u)][(g & 1u) * 2u]      = qw1 & 0x0F0F0F0Fu;
         sW[ml][2u + (g >> 1u)][(g & 1u) * 2u + 1u] = (qw1 >> 4u) & 0x0F0F0F0Fu;
 
-        // 2. X tile: 64 tokens x 16 words (two 32-blocks are contiguous), 4 per thread (coalesced)
         [[unroll]] for (uint e = 0u; e < 4u; ++e) {
             uint idx = lid + e * 256u;
             uint t = idx >> 4u, wi = idx & 15u;
@@ -65,7 +58,6 @@ void main() {
         }
         barrier();
 
-        // 3. 4x4 outputs, 8 dot4 each
         [[unroll]] for (uint h = 0u; h < 2u; ++h) {
         uvec4 xa[4], xb[4]; vec2 xd[4];
         [[unroll]] for (uint j = 0u; j < 4u; ++j) {
