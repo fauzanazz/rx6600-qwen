@@ -9,7 +9,7 @@ User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Co
 ## Environment
 
 - Windows host: Ryzen 5 5600X (6C/12T, AVX2), 32 GB RAM, RX 6600 (gfx1032). Driven from WSL2; WSL has no ROCm and no `/dev/kfd`, so the engine is a **Windows** exe (Vulkan), cross-compiled from WSL.
-- Repo: `~/github/rx6600-qwen`, branch `main`; pushed to GitHub up to `103b606`, later commits are local (see the end).
+- Repo: `~/github/rx6600-qwen`, branch `main`; all commits are pushed to GitHub.
 - Model (16 GB): `C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf`. Keep it on `C:`: the Windows exe would read a WSL path through 9P, which is slow for a 16 GB mmap. The old folder `/mnt/c/Users/mfauz/qwen35-vk-engine` is otherwise superseded; do not edit code there.
 - Toolchain (git-ignored): `tools/vktools/{zig,glslang,include}`.
 
@@ -56,7 +56,7 @@ Prefill changes since the 112.7 s @51.6K measurement: wave32 batched attention w
 
 Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K, parallel router top-K (`op_router_topk.comp`), vec4 F32 matvec (`matvec_f32.comp`), GQA-shared decode attention (`op_full_attn.comp`: one workgroup per KV head; per 256-position block, thread t scores position t for the 8 Q heads, then thread d accumulates output dim d over the block's V rows; split-K into up to 40 chunks of about 64 or more positions). Microbench at 52K positions: 710 µs (subgroup kernel) → 420 µs per layer. Prefill: two-lane pipelined hybrid MoE with `PREFILL_B = 1024` (`forward_batch`), lazy-rescale batched attention (`op_full_attn_batch.comp`), multi-token Q4S / Q4_K CPU dots, parallel CPU quantize and accumulate: TTFT 81.5 → 22.7 s at 11.6K and 274 → 113 s at 51.6K.
 
-Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/gguf.hpp`, `src/unicode_cats.hpp`; token IDs match llama.cpp on 5 cases incl. a 14,812-token pi prompt), chat template renders tool JSON like the official `tojson`, server echoes the prefilled `<think>\n` opener, repetition penalty is opt-in (default 1.0 like llama.cpp).
+Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/gguf.hpp`, `src/unicode_cats.hpp`; token IDs match llama.cpp on 5 cases incl. a 14,812-token pi prompt), chat template renders tool JSON like the official `tojson`, server echoes the prefilled `<think>\n` opener, repetition penalty is opt-in (default 1.0 like llama.cpp), `parse_tool_calls_xml` closes the arguments object (it returned `{"path":"..."` without `}`, so `pi` rejected every tool call).
 
 ## Hybrid MoE (option B, `--moe-cpu-thr`) — status after the speed pass
 
@@ -143,4 +143,4 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Repo state
 
-Committed on `main`: the docs/scripts setup, the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention), and the prefill work listed under "Current performance"; see `git log`. Commits after `103b606` are not pushed. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
+Committed on `main`: the docs/scripts setup, the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention), and the prefill work listed under "Current performance"; see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.

@@ -594,7 +594,7 @@ inline std::vector<ParsedCall> parse_tool_calls_xml(const std::string& text, siz
             emit_arg(key, text.substr(vstart, vend - vstart));
             p = vend + close.size();
         }
-        pc.args = args;
+        pc.args = args + "}";
         if (!pc.name.empty()) out.push_back(std::move(pc));
         size_t end = text.find("</tool_call>", tc);
         if (end == std::string::npos) break;
