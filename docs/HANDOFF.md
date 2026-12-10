@@ -9,7 +9,7 @@ User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Co
 ## Environment
 
 - Windows host: Ryzen 5 5600X (6C/12T, AVX2), 32 GB RAM, RX 6600 (gfx1032). Driven from WSL2; WSL has no ROCm and no `/dev/kfd`, so the engine is a **Windows** exe (Vulkan), cross-compiled from WSL.
-- Repo: `~/github/rx6600-qwen` (one commit `9795acb`; working tree has uncommitted edits, see the end).
+- Repo: `~/github/rx6600-qwen`, branch `main`; pushed to GitHub up to `b1b51ca`, later commits are local (see the end).
 - Model (16 GB): `C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf`. Keep it on `C:`: the Windows exe would read a WSL path through 9P, which is slow for a 16 GB mmap. The old folder `/mnt/c/Users/mfauz/qwen35-vk-engine` is otherwise superseded; do not edit code there.
 - Toolchain (git-ignored): `tools/vktools/{zig,glslang,include}`.
 
@@ -48,9 +48,11 @@ Restart rules (all learned the hard way):
 | Metric | Value |
 |---|---|
 | Decode | 47–48 tok/s short ctx (513 tokens); 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context (257 tokens) |
-| Prefill (fresh prompt) | TTFT 22.7 s @11.6K (509 tok/s), 112.7 s @51.6K (458 tok/s). The CPU computes uncached experts for 88–94% of the token-layers. At 11.6K the CPU is the limit (CPU experts 18.3 s of 22.7 s); at 51.6K the host waits 36.5 s for the GPU (mostly full attention) |
-| `--test-batch-equiv` | `cos=0.99078`, top-1 match |
+| Prefill (fresh prompt, `toktest_tmp/bench.sh`, `--threads 10`) | TTFT 20.5 s @11.6K (565 tok/s), 89.4–90.3 s @51.6K (571–577 tok/s). The CPU computes uncached experts for 88–94% of the token-layers and is the limit at both sizes: CPU experts 18.6 s of 20.5 s at 11.6K, 67 s of 90 s at 51.6K (there the host also waits ~20 s for the GPU). The live server uses `--threads 8`; its TTFT was not measured |
+| `--test-batch-equiv` | `cos=0.984`, top-1 match. 4.5K-token prefill logits vs the `QWENVK_SEQ_PREFILL` reference: KL 1.5e-5, same top-1 |
 | VRAM | ~6006 MiB of 6048 limit; 79/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`; the `PREFILL_B = 1024` scratch took 4 slots from the 83 cached before) |
+
+Prefill changes since the 112.7 s @51.6K measurement: wave32 batched attention with double-buffered fp16 V tiles and a transposed P·V pass (`shaders/op_full_attn_batch.comp`), KV growth in one pass, an LDS-tiled `gemm_f32` for the router and `ssm_ab` GEMMs, and an 8-row CPU down-projection tile (`dotn_q8k_rows8` in `src/quants.hpp`, Q4S and Q4_K experts).
 
 Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K, parallel router top-K (`op_router_topk.comp`), vec4 F32 matvec (`matvec_f32.comp`), GQA-shared decode attention (`op_full_attn.comp`: one workgroup per KV head; per 256-position block, thread t scores position t for the 8 Q heads, then thread d accumulates output dim d over the block's V rows; split-K into up to 40 chunks of about 64 or more positions). Microbench at 52K positions: 710 µs (subgroup kernel) → 420 µs per layer. Prefill: two-lane pipelined hybrid MoE with `PREFILL_B = 1024` (`forward_batch`), lazy-rescale batched attention (`op_full_attn_batch.comp`), multi-token Q4S / Q4_K CPU dots, parallel CPU quantize and accumulate: TTFT 81.5 → 22.7 s at 11.6K and 274 → 113 s at 51.6K.
 
@@ -127,7 +129,7 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Verification recipes
 
-- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.99` (0.993 with `--moe-cpu-thr 1.0`), same top-1.
+- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.984` at `--moe-cpu-thr 0.15`, same top-1.
 - Quality vs llama.cpp: service `llama-ref` = `./baseline/llama-server.exe -m <gguf> --host 127.0.0.1 --port 8086 -ngl 99 --n-cpu-moe 28 -c 20480 -t 10 --jinja` (stop qwen35vk first; same port). Compare `/completion` `n_probs` with our `--prompt-file <f> --n-predict 1 --dump-logits <out.bin>`; probe prompts live in `toktest_tmp/probe_*.txt`, outputs `toktest_tmp/pl_*.bin`.
 - Real pi traffic: `python3 scripts/replay.py <tag> "Hi" "Bisa apa aja" ...` (needs `debug/pi_req.json`).
 - Kernel time: `scripts/prof_run.sh` (`QWENVK_PROF=1`, ~12.8K-token prefill).
@@ -136,9 +138,9 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 - Hybrid MoE quality: `toktest_tmp/bench.sh 0.15 1 --test-moe-kl --prompt-file <text>` (the later `--prompt-file` wins) (KL table above; texts `toktest_tmp/kl_code.txt`, `toktest_tmp/kl_prose.txt`).
 - Hybrid MoE speed: `toktest_tmp/bench.sh <thr> <n_predict> [extra flags]`; read the `[HYBRID decode|prefill|batch|bench]` lines (token-layers sent to the CPU, dropped expert-tokens, syncs, ms per stage).
 - Expert swapping A/B: `sleep 30; toktest_tmp/bench.sh 0.15 513 --moe-swap 4` vs `--moe-swap 0`, alternating; the `[HYBRID decode]` line shows `swaps=` and `swap-worker=` ms.
-- CPU int8 dots (IQ3_S / Q4_K in place, `RowDot` unpacked, Q4S in place and unpacked): build line in the header of `src/cpu_dot_test.cpp`; run it with `-mavx2 -mfma -mf16c` and with `-mno-avx2`.
+- CPU int8 dots (IQ3_S / Q4_K in place, `RowDot` unpacked, Q4S in place and unpacked, 8-row tiles): `tools/vktools/zig/zig c++ -std=c++20 -O2 -mavx2 -mfma -mf16c -Isrc src/cpu_dot_test.cpp -o build/cpu_dot_test && build/cpu_dot_test`, then the same with `-mno-avx2`; exit 0 = all OK.
 - Not done yet: perplexity test of any change.
 
 ## Repo state
 
-Committed on `main` (not pushed): the docs/scripts setup (directory READMEs, `scripts/build.sh`, repo-local paths), the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), and the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
+Committed on `main`: the docs/scripts setup, the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention), and the prefill work listed under "Current performance"; see `git log`. Commits after `b1b51ca` are not pushed. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
