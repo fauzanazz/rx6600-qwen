@@ -547,20 +547,33 @@ struct GpuGraph {
             uint32_t drop_slots = (uint32_t)((deficit + (VkDeviceSize)L * slot_stride - 1) / ((VkDeviceSize)L * slot_stride));
             uint32_t new_slots = (cur_slots > drop_slots + 8) ? (cur_slots - drop_slots) : 8u;
             std::vector<std::pair<uint32_t, uint32_t>> evicted;
+            const VkBufferUsageFlags exp_use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            VkDeviceSize park_bytes = 0;
+            for (const auto& g : lg) park_bytes = std::max(park_bytes, (VkDeviceSize)new_slots * g.slot_stride);
+            VkBuf park{};
+            auto gpu_copy = [&](const VkBuf& src, const VkBuf& dst, VkDeviceSize bytes) {
+                vk.begin_batch();
+                const VkBufferCopy cp{0, 0, bytes};
+                vk.vkCmdCopyBuffer(vk.cmd, src.buffer, dst.buffer, 1, &cp);
+                vk.submit_batch();
+                vk.wait_batch();
+            };
             for (uint32_t l = 0; l < L; ++l) {
                 auto& lw = eng.layers[l];
                 auto& g  = lg[l];
-                vk.destroy_buffer(lw.exp_cache_buf, true);
+                VkBuf old = lw.exp_cache_buf;
                 VkDeviceSize keep_bytes = (VkDeviceSize)new_slots * g.slot_stride;
-                lw.exp_cache_buf = vk.create_buffer(keep_bytes,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-                for (uint32_t s = 0; s < new_slots; ++s) {
-                    int32_t e = layer_slot_exps[l][s];
-                    auto& sl = lw.slots[s];
-                    vk.upload_to_offset(lw.exp_cache_buf, sl.gate_off, lw.gate_exps_cpu.data + (size_t)e * lw.gate_exp_bytes, lw.gate_exp_bytes);
-                    vk.upload_to_offset(lw.exp_cache_buf, sl.up_off,   lw.up_exps_cpu.data   + (size_t)e * lw.up_exp_bytes,   lw.up_exp_bytes);
-                    vk.upload_to_offset(lw.exp_cache_buf, sl.down_off, lw.down_exps_cpu.data + (size_t)e * lw.down_exp_bytes, lw.down_exp_bytes);
+                if (vk.vram_allocated + keep_bytes <= vk.vram_limit_bytes) {
+                    lw.exp_cache_buf = vk.create_buffer(keep_bytes, exp_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+                    gpu_copy(old, lw.exp_cache_buf, keep_bytes);
+                    vk.destroy_buffer(old, true);
+                } else {
+                    if (!park.size) park = vk.create_buffer(park_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, false);
+                    gpu_copy(old, park, keep_bytes);
+                    vk.destroy_buffer(old, true);
+                    lw.exp_cache_buf = vk.create_buffer(keep_bytes, exp_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+                    gpu_copy(park, lw.exp_cache_buf, keep_bytes);
                 }
                 for (uint32_t s = new_slots; s < lw.cache_slots; ++s) {
                     int32_t e = layer_slot_exps[l][s];
@@ -575,6 +588,7 @@ struct GpuGraph {
                 vk.update_ds_binding(g.ds_routed_down,   0, lw.exp_cache_buf, 0);
                 vk.update_ds_binding(g.ds_routed_down_b, 0, lw.exp_cache_buf, 0);
             }
+            if (park.size) vk.destroy_buffer(park, false);
             vk.upload_to_offset(buf_exp_map, 0, exp_map_host.data(), exp_map_host.size() * sizeof(int32_t));
             if (!plan_map.empty()) plan_map = exp_map_host;
             if (moe_cpu_thr < 1.0f) prepare_cpu_experts(eng, evicted);
@@ -1482,6 +1496,7 @@ struct GpuGraph {
         for (uint32_t l = 0; l < cfg.n_layers; ++l) if (!lg[l].skip_layer) last_l = l;
         auto first_cpu_tok = [&](uint32_t l, bool logits) { return l != last_l ? 0u : logits ? B - 1u : B; };
         const size_t n = toks.size();
+        ensure_kv(pos0 + (uint32_t)n, pos0);
         const bool pipelined = (moe_cpu_thr < 1.0f || eng.track_exp_freq) && n >= PIPE_MIN_TOKENS;
         size_t nc = (n + PREFILL_B - 1) / PREFILL_B;
         if (pipelined) nc += nc & 1u;
