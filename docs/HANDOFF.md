@@ -50,7 +50,7 @@ Restart rules (all learned the hard way):
 | Decode | 47–48 tok/s short ctx (513 tokens); 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context (257 tokens) |
 | Prefill (fresh prompt) | TTFT 22.7 s @11.6K (509 tok/s), 112.7 s @51.6K (458 tok/s). The CPU computes uncached experts for 88–94% of the token-layers. At 11.6K the CPU is the limit (CPU experts 18.3 s of 22.7 s); at 51.6K the host waits 36.5 s for the GPU (mostly full attention) |
 | `--test-batch-equiv` | `cos=0.99078`, top-1 match |
-| VRAM | ~6030 MiB of 6048 limit; 83/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`) |
+| VRAM | ~6006 MiB of 6048 limit; 79/256 experts per layer cached (freq-calibrated, `models/expert_freq.bin`; the `PREFILL_B = 1024` scratch took 4 slots from the 83 cached before) |
 
 Optimizations already done this session: command-buffer batching (1 submit per token), fused SwiGLU, subgroup-parallel + split-K decode attention, batched prefill with int8 GEMMs (`gemm_i8.comp`, `gemm_q4_i8`), int8 QK prefill attention, 3-pass GDN (`op_gdn_prep_batch` / `op_gdn_step_batch` CW=64 / `op_gdn_out_batch`), MoE prepass, prefix caching with recurrent-state checkpoints, dynamic KV growth to 256K, parallel router top-K (`op_router_topk.comp`), vec4 F32 matvec (`matvec_f32.comp`), GQA-shared decode attention (`op_full_attn.comp`: one workgroup per KV head; per 256-position block, thread t scores position t for the 8 Q heads, then thread d accumulates output dim d over the block's V rows; split-K into up to 40 chunks of about 64 or more positions). Microbench at 52K positions: 710 µs (subgroup kernel) → 420 µs per layer. Prefill: two-lane pipelined hybrid MoE with `PREFILL_B = 1024` (`forward_batch`), lazy-rescale batched attention (`op_full_attn_batch.comp`), multi-token Q4S / Q4_K CPU dots, parallel CPU quantize and accumulate: TTFT 81.5 → 22.7 s at 11.6K and 274 → 113 s at 51.6K.
 
@@ -58,7 +58,7 @@ Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/ggu
 
 ## Hybrid MoE (option B, `--moe-cpu-thr`) — status after the speed pass
 
-**Root cause of the quality regression** (proven): the GPU graph routes only among the 83 experts cached in VRAM. On a 33-token chat prompt, 39% of the true top-8 router weight went to uncached experts on average. This gave the "How can …" / broken-text replies in pi. `--moe-cpu-thr 0.15` fixes it: the CPU computes the uncached experts of the tokens that need them.
+**Root cause of the quality regression** (proven): the GPU graph routes only among the experts cached in VRAM (83 per layer then, 79 now). On a 33-token chat prompt, 39% of the true top-8 router weight went to uncached experts on average. This gave the "How can …" / broken-text replies in pi. `--moe-cpu-thr 0.15` fixes it: the CPU computes the uncached experts of the tokens that need them.
 
 **Design** (`src/gpu_graph.hpp`, `shaders/op_router_topk.comp`, `shaders/moe_hostsync.comp`): `op_router_topk` computes the exact top-K per token. If the uncached share is <= thr it routes among the cached experts (as before); otherwise the cached experts keep their true weight, the smallest uncached experts are dropped while the dropped weight stays <= thr, and the rest are marked for the CPU in a 32-float route record per token (layout in the shader). The CPU computes those experts (`run_cpu_experts`) while the GPU runs the cached ones, then the GPU adds the CPU result to `h`.
 
