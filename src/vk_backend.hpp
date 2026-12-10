@@ -62,6 +62,7 @@ struct VkBackend {
     PFN_vkEnumeratePhysicalDevices vkEnumeratePhysicalDevices = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties = nullptr;
+    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties vkGetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 vkGetPhysicalDeviceMemoryProperties2 = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
@@ -116,6 +117,7 @@ struct VkBackend {
     // Device-uncached host memory (VK_AMD_device_coherent_memory) + memory-model atomics at device
     // scope: shaders and the host can hand data back and forth inside one submit (hybrid MoE decode).
     bool has_host_sync = false;
+    bool has_sg32 = false;
 
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -189,6 +191,7 @@ struct VkBackend {
         LOAD_VK(vkEnumeratePhysicalDevices);
         LOAD_VK(vkEnumerateDeviceExtensionProperties);
         LOAD_VK(vkGetPhysicalDeviceProperties);
+        LOAD_VK(vkGetPhysicalDeviceProperties2);
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties);
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties2);
         LOAD_VK(vkGetPhysicalDeviceFeatures2);
@@ -277,13 +280,14 @@ struct VkBackend {
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, nullptr);
         std::vector<VkExtensionProperties> exts(ext_cnt);
         vkEnumerateDeviceExtensionProperties(phys, nullptr, &ext_cnt, exts.data());
-        bool has_idot = false, has_coh = false;
+        bool has_idot = false, has_coh = false, has_sgc = false;
         for (auto& e : exts) {
             if (std::string(e.extensionName) == VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) has_idot = true;
             if (std::string(e.extensionName) == VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME) has_coh = true;
+            if (std::string(e.extensionName) == VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) has_sgc = true;
         }
         if (!has_idot) throw std::runtime_error("GPU lacks VK_KHR_shader_integer_dot_product (needed by MoE int8 kernels)");
-        const char* dev_exts[] = { VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME };
+        std::vector<const char*> dev_exts{VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME};
         VkPhysicalDeviceShaderIntegerDotProductFeatures idot{};
         idot.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
         idot.shaderIntegerDotProduct = VK_TRUE;
@@ -299,15 +303,39 @@ struct VkBackend {
             vkGetPhysicalDeviceFeatures2(phys, &f2);  // fills vmm + cohf; enabling every supported bit is valid
             has_host_sync = cohf.deviceCoherentMemory && vmm.vulkanMemoryModel && vmm.vulkanMemoryModelDeviceScope;
         }
-        if (has_host_sync) idot.pNext = &vmm;
+        if (has_host_sync) {
+            idot.pNext = &vmm;
+            dev_exts.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+        }
+        VkPhysicalDeviceSubgroupSizeControlFeatures sgcf{};
+        sgcf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+        if (has_sgc) {
+            VkPhysicalDeviceSubgroupSizeControlProperties sgcp{};
+            sgcp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &sgcp;
+            vkGetPhysicalDeviceProperties2(phys, &p2);
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &sgcf;
+            vkGetPhysicalDeviceFeatures2(phys, &f2);
+            has_sg32 = sgcf.subgroupSizeControl && sgcp.minSubgroupSize <= 32u && sgcp.maxSubgroupSize >= 32u &&
+                       (sgcp.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        }
+        if (has_sg32) {
+            sgcf.pNext = idot.pNext;
+            idot.pNext = &sgcf;
+            dev_exts.push_back(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+        }
 
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &idot;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = has_host_sync ? 2 : 1;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = (uint32_t)dev_exts.size();
+        dci.ppEnabledExtensionNames = dev_exts.data();
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, queue_family, 0, &queue);
 
@@ -425,9 +453,9 @@ struct VkBackend {
         load_pipeline((uint32_t)GgmlType::Q8_0,  shader_dir + "/fused_swiglu_q8_0.spv", true);
         load_pipeline((uint32_t)GgmlType::Q4_K,  shader_dir + "/fused_swiglu_q4_k.spv", true);
         load_pipeline((uint32_t)GgmlType::IQ3_S, shader_dir + "/fused_swiglu_iq3_s.spv", true);
-        auto try_op = [&](const std::string& name, bool is4) {
+        auto try_op = [&](const std::string& name, bool is4, uint32_t subgroup = 0) {
             std::ifstream tf(shader_dir + "/" + name + ".spv", std::ios::binary);
-            if (tf.good()) op_pipes[name] = load_spv_pipe(shader_dir + "/" + name + ".spv", is4 ? pipe_layout_fused : pipe_layout);
+            if (tf.good()) op_pipes[name] = load_spv_pipe(shader_dir + "/" + name + ".spv", is4 ? pipe_layout_fused : pipe_layout, subgroup);
         };
         try_op("op_rmsnorm", false);
         try_op("op_add", false);
@@ -463,7 +491,7 @@ struct VkBackend {
         try_op("op_gdn_prep_batch", true);
         try_op("op_gdn_out_batch", true);
         try_op("op_full_attn_kv_write", true);
-        try_op("op_full_attn_batch", true);
+        try_op("op_full_attn_batch", true, 32u);
         try_op("routed_swiglu_iq3_s_batch", true);
         try_op("moe_prep_q8", true);
         try_op("moe_quant_act", true);
@@ -935,7 +963,7 @@ struct VkBackend {
     }
 
 private:
-    VkPipeline load_spv_pipe(const std::string& spv_path, VkPipelineLayout layout) {
+    VkPipeline load_spv_pipe(const std::string& spv_path, VkPipelineLayout layout, uint32_t subgroup = 0) {
         std::ifstream f(spv_path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("Failed to open SPIR-V: " + spv_path);
         size_t sz = (size_t)f.tellg();
@@ -957,6 +985,10 @@ private:
         cpci.stage.module = sm;
         cpci.stage.pName = "main";
         cpci.layout = layout;
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rss{};
+        rss.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        rss.requiredSubgroupSize = subgroup;
+        if (subgroup == 32u && has_sg32) cpci.stage.pNext = &rss;
 
         VkPipeline pipe = VK_NULL_HANDLE;
         VK_CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe));
@@ -964,8 +996,8 @@ private:
         return pipe;
     }
 
-    void load_pipeline(uint32_t key, const std::string& spv_path, bool fused = false) {
-        VkPipeline pipe = load_spv_pipe(spv_path, fused ? pipe_layout_fused : pipe_layout);
+    void load_pipeline(uint32_t key, const std::string& spv_path, bool fused = false, uint32_t subgroup = 0) {
+        VkPipeline pipe = load_spv_pipe(spv_path, fused ? pipe_layout_fused : pipe_layout, subgroup);
         if (fused) fused_pipelines[key] = pipe;
         else pipelines[key] = pipe;
     }

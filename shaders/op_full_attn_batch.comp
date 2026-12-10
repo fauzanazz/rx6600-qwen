@@ -14,7 +14,6 @@
 // Q.K in int8: q is quantized per 32-dim block (lane s owns block s) and dotted with the raw
 // Q4_64 nibbles of K via dotPacked4x8EXT (even/odd dims split by mask, same as quant_x_q8):
 //   score_part = dk * (dq * dot(q8, nib) - 8 * dq * sum(q8))
-// P.V stays fp32; lane s owns dims i*32 + s*4 + c (interleaved: bank-conflict-free LDS reads).
 //
 // Q4_64 KV layout per (layer, k/v, pos, kv_head): 4 blocks of 64 dims * 9 uint32 = 36 uint32 (144 bytes)
 //   Per full_attn layer: K[max_ctx * 2 * 36 uint32] followed by V[max_ctx * 2 * 36 uint32]
@@ -41,10 +40,10 @@ layout(push_constant) uniform PC {
 #define TK 16u
 #define NM 0x0F0F0F0Fu
 
-shared uvec4 s_kq[TK * 8u];
-shared uvec4 s_kh[TK * 8u];
-shared float s_kd[TK * 8u];   // matching K scale
-shared vec4  s_v[TK * 64u];   // [pos_in_tile * 64 + dim / 4]
+shared uvec4 s_kq[2u * TK * 8u];
+shared uvec4 s_kh[2u * TK * 8u];
+shared float s_kd[2u * TK * 8u];   // matching K scale
+shared uvec4 s_v[2u * TK * 32u];
 
 // RMSNorm + partial RoPE + 1/sqrt(256) scale for this lane's 32-dim block s, then int8 quantize.
 // Must be called in uniform control flow (clustered add + shuffle).
@@ -94,6 +93,57 @@ int qk_dot(uvec4 wa, uvec4 wb, uvec4 kl, uvec4 kh) {
     return dotPacked4x8AccSatEXT(int(wb.w), int(kh.w), r);
 }
 
+
+void ld_tile(uint k0, uint kend, uint t, uint kvh, uint kb, uint vb, out uvec4 vr, out uvec4 kr, out uint ks) {
+    uint pi = t >> 5u, w = t & 31u;
+    vr = uvec4(0u, 0x88888888u, 0u, 0x88888888u);
+    [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+        uint kp = k0 + pi * 2u + e;
+        if (kp <= kend) {
+            uint bo = vb + kp * 72u + kvh * 36u + (w >> 3u) * 9u;
+            vr[e * 2u] = kv_u32[bo];
+            vr[e * 2u + 1u] = kv_u32[bo + 1u + (w & 7u)];
+        }
+    }
+    kr = uvec4(0u); ks = 0u;   // out-of-range positions score 0 and are masked below
+    if (t < TK * 8u) {  // TK * 8 <= 256
+        uint ki = t >> 3u, b = t & 7u;
+        uint kp = k0 + ki;
+        if (kp <= kend) {
+            uint bo = kb + kp * 72u + kvh * 36u + (b >> 1u) * 9u;
+            ks = kv_u32[bo];
+            uint wo = bo + 1u + (b & 1u) * 4u;
+            kr = uvec4(kv_u32[wo], kv_u32[wo + 1u], kv_u32[wo + 2u], kv_u32[wo + 3u]);
+        }
+    }
+}
+
+void st_tile(uint cb, uint t, uvec4 vr, uvec4 kr, uint ks) {
+    uint pi = t >> 5u, w = t & 31u;
+    vec4 lo[2], hi[2];
+    [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+        vec2 sc = unpackHalf2x16(vr[e * 2u]);
+        float scl = (((w & 7u) >> 2u) == 0u) ? sc.x : sc.y;
+        uint word = vr[e * 2u + 1u];
+        lo[e] = (vec4(float(bitfieldExtract(word, 0, 4)),  float(bitfieldExtract(word, 4, 4)),
+                      float(bitfieldExtract(word, 8, 4)),  float(bitfieldExtract(word, 12, 4))) - 8.0) * scl;
+        hi[e] = (vec4(float(bitfieldExtract(word, 16, 4)), float(bitfieldExtract(word, 20, 4)),
+                      float(bitfieldExtract(word, 24, 4)), float(bitfieldExtract(word, 28, 4))) - 8.0) * scl;
+    }
+    uint vo = cb * (TK * 32u) + pi * 64u + w * 2u;
+    s_v[vo] = uvec4(packHalf2x16(vec2(lo[0].x, lo[1].x)), packHalf2x16(vec2(lo[0].y, lo[1].y)),
+                    packHalf2x16(vec2(lo[0].z, lo[1].z)), packHalf2x16(vec2(lo[0].w, lo[1].w)));
+    s_v[vo + 1u] = uvec4(packHalf2x16(vec2(hi[0].x, hi[1].x)), packHalf2x16(vec2(hi[0].y, hi[1].y)),
+                         packHalf2x16(vec2(hi[0].z, hi[1].z)), packHalf2x16(vec2(hi[0].w, hi[1].w)));
+    if (t < TK * 8u) {
+        vec2 sc = unpackHalf2x16(ks);
+        uint ko = cb * (TK * 8u) + t;
+        s_kq[ko] = kr & NM;
+        s_kh[ko] = (kr >> 4u) & NM;
+        s_kd[ko] = ((t & 1u) == 0u) ? sc.x : sc.y;
+    }
+}
+
 void main() {
     uint kvh = gl_WorkGroupID.x;
     uint t   = gl_LocalInvocationID.x;
@@ -116,78 +166,88 @@ void main() {
     vec4 acca[8], accb[8];
     [[unroll]] for (uint i = 0u; i < 8u; ++i) { acca[i] = vec4(0.0); accb[i] = vec4(0.0); }
     float ma = -1e30, la = 0.0, mb = -1e30, lb = 0.0;
+    uint j0 = s >> 1u;
 
     uint k_layer_base = pc.kv_off;
     uint v_layer_base = pc.kv_off + pc.max_ctx * 72u;
 
+    uvec4 vr, kr;
+    uint ks;
+    ld_tile(0u, kend, t, kvh, k_layer_base, v_layer_base, vr, kr, ks);
+    st_tile(0u, t, vr, kr, ks);
+    barrier();
+    uint cb = 0u;
     for (uint k0 = 0u; k0 <= kend; k0 += TK) {
-        // 1. Stage the tile: V dequantized to fp32 (1 word per thread), K copied packed (64 threads).
-        [[unroll]] for (uint vi = t; vi < TK * 32u; vi += 256u) {
-            uint ki = vi >> 5u, w = vi & 31u;   // TK * 32 V words
-            uint kp = k0 + ki;
-            vec4 lo = vec4(0.0), hi = vec4(0.0);
-            if (kp <= kend) {
-                uint bo = v_layer_base + kp * 72u + kvh * 36u + (w >> 3u) * 9u;
-                vec2 sc = unpackHalf2x16(kv_u32[bo]);
-                float scl = (((w & 7u) >> 2u) == 0u) ? sc.x : sc.y;
-                uint word = kv_u32[bo + 1u + (w & 7u)];
-                lo = (vec4(float(bitfieldExtract(word, 0, 4)),  float(bitfieldExtract(word, 4, 4)),
-                           float(bitfieldExtract(word, 8, 4)),  float(bitfieldExtract(word, 12, 4))) - 8.0) * scl;
-                hi = (vec4(float(bitfieldExtract(word, 16, 4)), float(bitfieldExtract(word, 20, 4)),
-                           float(bitfieldExtract(word, 24, 4)), float(bitfieldExtract(word, 28, 4))) - 8.0) * scl;
+        bool more = k0 + TK <= kend;
+        if (more) ld_tile(k0 + TK, kend, t, kvh, k_layer_base, v_layer_base, vr, kr, ks);
+        uint vo = cb * (TK * 32u), ko = cb * (TK * 8u);
+        [[unroll]] for (uint h = 0u; h < TK / 8u; ++h) {
+            float ya[4], yb[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                uint ia = ko + (h * 8u + (j ^ s)) * 8u + s, ib = ko + (h * 8u + ((j + 4u) ^ s)) * 8u + s;
+                float xa0 = s_kd[ia] * (qda * float(qk_dot(qa0, qa1, s_kq[ia], s_kh[ia])) - qca);
+                float xb0 = s_kd[ia] * (qdb * float(qk_dot(qb0, qb1, s_kq[ia], s_kh[ia])) - qcb);
+                float xa1 = s_kd[ib] * (qda * float(qk_dot(qa0, qa1, s_kq[ib], s_kh[ib])) - qca);
+                float xb1 = s_kd[ib] * (qdb * float(qk_dot(qb0, qb1, s_kq[ib], s_kh[ib])) - qcb);
+                ya[j] = xa0 + subgroupShuffleXor(xa1, 4u);
+                yb[j] = xb0 + subgroupShuffleXor(xb1, 4u);
             }
-            s_v[ki * 64u + w * 2u] = lo;
-            s_v[ki * 64u + w * 2u + 1u] = hi;
-        }
-        if (t < TK * 8u) {  // TK * 8 <= 256
-            uint ki = t >> 3u, b = t & 7u;
-            uint kp = k0 + ki;
-            uvec4 kw = uvec4(0u);
-            float kd = 0.0;                    // out-of-range positions score 0 and are masked below
-            if (kp <= kend) {
-                uint bo = k_layer_base + kp * 72u + kvh * 36u + (b >> 1u) * 9u;
-                vec2 sc = unpackHalf2x16(kv_u32[bo]);
-                kd = ((b & 1u) == 0u) ? sc.x : sc.y;
-                uint wo = bo + 1u + (b & 1u) * 4u;
-                kw = uvec4(kv_u32[wo], kv_u32[wo + 1u], kv_u32[wo + 2u], kv_u32[wo + 3u]);
-            }
-            s_kq[t] = kw & NM;
-            s_kh[t] = (kw >> 4u) & NM;
-            s_kd[t] = kd;
-        }
-        barrier();
-
-        [[unroll]] for (uint ki = 0u; ki < TK; ++ki) {
-            uvec4 kl = s_kq[ki * 8u + s], kh = s_kh[ki * 8u + s];
-            float kd = s_kd[ki * 8u + s];
-            float sa = subgroupClusteredAdd(kd * (qda * float(qk_dot(qa0, qa1, kl, kh)) - qca), 8u);
-            float sb = subgroupClusteredAdd(kd * (qdb * float(qk_dot(qb0, qb1, kl, kh)) - qcb), 8u);
-            bool oka = k0 + ki <= posa, okb = k0 + ki <= posb;
-            if (oka && sa > ma + 8.0) {
-                float c = exp(ma - sa);
+            ya[0] += subgroupShuffleXor(ya[2], 2u); ya[1] += subgroupShuffleXor(ya[3], 2u);
+            yb[0] += subgroupShuffleXor(yb[2], 2u); yb[1] += subgroupShuffleXor(yb[3], 2u);
+            float sa = ya[0] + subgroupShuffleXor(ya[1], 1u);
+            float sb = yb[0] + subgroupShuffleXor(yb[1], 1u);
+            uint kp = k0 + h * 8u + s;
+            bool oka = kp <= posa, okb = kp <= posb;
+            float mxa = subgroupClusteredMax(oka ? sa : -1e30, 8u);
+            float mxb = subgroupClusteredMax(okb ? sb : -1e30, 8u);
+            if (mxa > ma + 8.0) {
+                float c = exp(ma - mxa);
                 la *= c;
                 [[unroll]] for (uint i = 0u; i < 8u; ++i) acca[i] *= c;
-                ma = sa;
+                ma = mxa;
             }
-            if (okb && sb > mb + 8.0) {
-                float c = exp(mb - sb);
+            if (mxb > mb + 8.0) {
+                float c = exp(mb - mxb);
                 lb *= c;
                 [[unroll]] for (uint i = 0u; i < 8u; ++i) accb[i] *= c;
-                mb = sb;
+                mb = mxb;
             }
-            float pa = oka ? exp(sa - ma) : 0.0;
-            float pb = okb ? exp(sb - mb) : 0.0;
-            la += pa; lb += pb;
-            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
-                vec4 vv = s_v[ki * 64u + i * 8u + s];
-                acca[i] += pa * vv;
-                accb[i] += pb * vv;
+            float pa = oka ? exp(sa - ma + 3.0) : 0.0;
+            float pb = okb ? exp(sb - mb + 3.0) : 0.0;
+            bool odd = (s & 1u) != 0u;
+            uint owa = packHalf2x16(vec2(pa, subgroupShuffleXor(pa, 1u)));
+            uint owb = packHalf2x16(vec2(pb, subgroupShuffleXor(pb, 1u)));
+            la += unpackHalf2x16(owa).x;
+            lb += unpackHalf2x16(owb).x;
+            uint nba = subgroupShuffleXor(owa, 1u), nbb = subgroupShuffleXor(owb, 1u);
+            uint pra0 = odd ? nba : owa;
+            uint prb0 = odd ? nbb : owb;
+            uint pra[4], prb[4];
+            pra[0] = pra0; prb[0] = prb0;
+            pra[1] = subgroupShuffleXor(pra0, 2u); prb[1] = subgroupShuffleXor(prb0, 2u);
+            pra[2] = subgroupShuffleXor(pra0, 4u); prb[2] = subgroupShuffleXor(prb0, 4u);
+            pra[3] = subgroupShuffleXor(pra0, 6u); prb[3] = subgroupShuffleXor(prb0, 6u);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                vec2 a2 = unpackHalf2x16(pra[r]), b2 = unpackHalf2x16(prb[r]);
+                uint vb0 = vo + (h * 4u + (j0 ^ r)) * 64u + s;
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                    uvec4 vv = s_v[vb0 + i * 8u];
+                    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                        vec2 v2 = unpackHalf2x16(vv[c]);
+                        acca[i][c] = fma(a2.x, v2.x, fma(a2.y, v2.y, acca[i][c]));
+                        accb[i][c] = fma(b2.x, v2.x, fma(b2.y, v2.y, accb[i][c]));
+                    }
+                }
             }
         }
+        if (more) st_tile(cb ^ 1u, t, vr, kr, ks);
         barrier();
+        cb ^= 1u;
     }
 
     // 3. Normalize, gate, write.
+    la = subgroupClusteredAdd(la, 8u);
+    lb = subgroupClusteredAdd(lb, 8u);
     if (va) {
         float inv_l = 1.0 / la;
         [[unroll]] for (uint i = 0u; i < 8u; ++i) {
