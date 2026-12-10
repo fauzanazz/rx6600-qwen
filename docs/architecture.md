@@ -8,7 +8,7 @@
 flowchart TD
     Req["HTTP / CLI Request"] --> Tok["GGUF BPE Tokenizer (src/gguf.hpp)"]
     Tok --> PC["PrefixCache (src/http_server.hpp)"]
-    PC -->|"Prefill (>1 tok)"| Batch["GpuGraph::forward_batch (PREFILL_B=256)"]
+    PC -->|"Prefill (>1 tok)"| Batch["GpuGraph::forward_batch (PREFILL_B=1024)"]
     PC -->|"Decode (1 tok)"| Dec["GpuGraph::forward_token"]
     Batch --> Layers["40 Transformer Layers (Vulkan Compute)"]
     Dec --> Layers
@@ -33,7 +33,7 @@ flowchart TD
 - **GPU Graph ([`src/gpu_graph.hpp`](../src/gpu_graph.hpp))**:
   - Pre-allocates descriptor sets per layer to avoid per-token descriptor churn.
   - **Decode path (`forward_token`)**: Single-token matvec kernels (`matvec_*.comp`, `fused_swiglu_*.comp`, `routed_*`), recurrent GDN step (`op_gdn_step.comp`), and split full attention (`op_full_attn.comp`, `op_full_attn_merge.comp`).
-  - **Batched prefill path (`forward_batch`)**: Processes chunks up to `PREFILL_B = 256` tokens using tiled GEMM and int8-quantized activation GEMM (`quant_x_q8.comp`, `gemm_i8.comp`, `gemm_q4_i8.comp`), batched Conv1D/GDN (`op_conv1d_silu_batch.comp`, `op_gdn_*_batch.comp`), and batched routed MoE (`routed_*_batch.comp`).
+  - **Batched prefill path (`forward_batch`)**: Processes chunks up to `PREFILL_B = 1024` tokens using tiled GEMM and int8-quantized activation GEMM (`quant_x_q8.comp`, `gemm_i8.comp`, `gemm_q4_i8.comp`), batched Conv1D/GDN (`op_conv1d_silu_batch.comp`, `op_gdn_*_batch.comp`), and batched routed MoE (`routed_*_batch.comp`).
   - **Optional `Q4_64` repacking (`--fast-q4`)**: Repacks selected dense projections into 36-byte/64-weight blocks (`quantize_tensor_q4_fast`) for higher effective memory bandwidth and lower VRAM footprint.
   - **Dynamic KV cache**: Starts at `min(ctx_len, 8192)` tokens (~45 MiB) and grows on demand via `grow_kv_cache` up to `--ctx` (up to 256K).
   - **State snapshots**: `save_recurrent_state` / `restore_recurrent_state` snapshot GDN Conv1D + SSM recurrent states for prefix cache rollback across multi-turn chats.
@@ -44,7 +44,7 @@ flowchart TD
 Because Windows WDDM reserves part of physical VRAM, `--vram-limit-mb` defaults to `6200` (recommended `6048` for 256K context). Allocation order in [`src/main.cpp`](../src/main.cpp) and [`src/qwen35_engine.hpp`](../src/qwen35_engine.hpp):
 
 1. **Dense core weights**: `output.weight`, all 40 layers' attention/GDN projections and shared experts.
-2. **Reserved graph & state headroom** (`reserve_vram_mb`): base graph buffers (260 MiB) + initial KV cache (`min(ctx, 8192)`) + prefill scratch for `PREFILL_B = 256` (reduced by 320 MiB when `--fast-q4` frees dense weight space).
+2. **Reserved graph & state headroom** (`reserve_vram_mb`): base graph buffers (276 MiB) + initial KV cache (`min(ctx, 8192)`) + prefill scratch for `PREFILL_B = 1024` (reduced by 320 MiB when `--fast-q4` frees dense weight space).
 3. **Per-layer GPU routed-expert cache**: All remaining VRAM under `vram_limit_mb` is divided evenly across the 40 layers into fixed-size expert slots. Uncached routed experts execute on the CPU `ThreadPool` (AVX2/FMA/F16C) and merge back into the layer output.
 
 ## Shader Inventory ([`shaders/`](../shaders/))

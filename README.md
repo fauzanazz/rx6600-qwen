@@ -8,7 +8,7 @@ For the full pipeline, shader inventory, and VRAM budget layout, see [`docs/arch
 
 - **Pure Vulkan compute** with dynamic `vulkan-1.dll` loading (`VK_NO_PROTOTYPES`) — zero Vulkan SDK runtime dependency.
 - **Zero-dependency C++20 core**: built-in GGUF v3 mmap loader + BPE tokenizer ([`src/gguf.hpp`](src/gguf.hpp)), CPU/GPU quantized kernels ([`src/quants.hpp`](src/quants.hpp)), and Winsock2 OpenAI-compatible HTTP/SSE server ([`src/http_server.hpp`](src/http_server.hpp)).
-- **GPU graph execution** ([`src/gpu_graph.hpp`](src/gpu_graph.hpp)): pre-allocated descriptor sets, single-token decode and batched prefill (`PREFILL_B = 256`), int8-activated GEMM paths, and optional `Q4_64` fast dense weight repacking (`--fast-q4`).
+- **GPU graph execution** ([`src/gpu_graph.hpp`](src/gpu_graph.hpp)): pre-allocated descriptor sets, single-token decode and batched prefill (`PREFILL_B = 1024`), int8-activated GEMM paths, and optional `Q4_64` fast dense weight repacking (`--fast-q4`).
 - **8 GB VRAM budget management**: pins dense core weights and shared experts in VRAM, allocates remaining budget to a per-layer GPU LRU routed-expert cache (with optional offline frequency calibration via `--calibrate-cache` / `--cache-map`), and dynamically grows full-attention KV cache on demand up to `--ctx` (tested up to 256K).
 - **OpenAI API + WSL2 bridge**: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming SSE, tool calls, prefix caching; thinking text is returned inline in `content` as `<think>…</think>`, not as `reasoning_content`), plus [`wsl_proxy.py`](wsl_proxy.py) for zero-firewall WSL2-to-Windows forwarding.
 
@@ -139,7 +139,7 @@ flowchart LR
 - The binary targets Windows x64 only: [`src/vk_backend.hpp:VkBackend::init`](src/vk_backend.hpp) loads `vulkan-1.dll`, and [`src/http_server.hpp:run_openai_server`](src/http_server.hpp) has a body only under `_WIN32` (elsewhere it returns at once).
 - The engine supports one model architecture (Qwen3.5 MoE: 40 layers, 256 experts, top-8) and fixes several dimensions in code; see [`src/README.md`](src/README.md#invariants).
 - Shader file names are an interface between [`shaders/`](shaders/), the build ([`scripts/build.sh`](scripts/build.sh)) and [`src/vk_backend.hpp:VkBackend::init`](src/vk_backend.hpp). Renaming a shader breaks pipeline lookup.
-- `GpuGraph::PREFILL_B` in [`src/gpu_graph.hpp`](src/gpu_graph.hpp) must match the caps in `shaders/routed_*_batch.comp`.
+- `GpuGraph::PREFILL_B` in [`src/gpu_graph.hpp`](src/gpu_graph.hpp) sets the prefill chunk size and the prefill VRAM scratch; the `reserve_vram_mb` formula in `src/main.cpp` must follow it. The batch shaders take B as a push constant and have no fixed cap.
 - `tools/`, `build/`, `models/`, `toktest_tmp/`, logs and binaries are git-ignored; a fresh clone needs the toolchain and model supplied locally.
 
 ## Global Side Effects
