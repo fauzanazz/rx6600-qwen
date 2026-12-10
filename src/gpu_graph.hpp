@@ -625,7 +625,7 @@ struct GpuGraph {
     VkDescriptorSet ds_hs_pub = VK_NULL_HANDLE, ds_hs_add = VK_NULL_HANDLE;
     struct CpuExpJob { int32_t e; std::vector<std::pair<uint32_t, float>> toks; };  // (token, weight)
     std::vector<CpuExpJob> cpu_jobs;
-    std::vector<float> cpu_acts, cpu_out;
+    std::vector<float> cpu_acts;
     std::vector<uint32_t> cpu_toks;          // tokens of this layer that have CPU experts
     std::vector<BlockQ8K> cpu_xq, cpu_aq;    // Q8_K hnorm rows / SwiGLU activations
     // Q4S copies of the IQ3_S matrices the CPU computes: [(l * 256 + e) * 3 + t], t = 0 gate,
@@ -967,9 +967,17 @@ struct GpuGraph {
         for (size_t j = 0; j < nj; ++j) aoff[j + 1] = aoff[j] + cpu_jobs[j].toks.size();
         moe_cpu_exp_toks += aoff[nj];
         cpu_xq.resize((size_t)B * nbH);
-        for (uint32_t bt : cpu_toks) quantize_row_q8k(X + (size_t)bt * H, cpu_xq.data() + (size_t)bt * nbH, H);
+        constexpr size_t QT = 16, QA = 64;
+        auto par = [&](size_t n, std::function<void(size_t)> f) {
+            if (n == 1) { f(0); return; }
+            eng.pool.launch(n, std::move(f));
+            eng.pool.wait();
+        };
+        par((cpu_toks.size() + QT - 1) / QT, [&](size_t id) {
+            for (size_t i = id * QT, e = std::min(cpu_toks.size(), i + QT); i < e; ++i)
+                quantize_row_q8k(X + (size_t)cpu_toks[i] * H, cpu_xq.data() + (size_t)cpu_toks[i] * nbH, H);
+        });
         cpu_acts.resize(aoff[nj] * I);
-        cpu_out.assign((size_t)B * H, 0.0f);
         const TensorInfo* mt[3] = {&lw.gate_exps_cpu, &lw.up_exps_cpu, &lw.down_exps_cpu};
         const size_t mbytes[3] = {lw.gate_exp_bytes, lw.up_exp_bytes, lw.down_exp_bytes};
         const size_t mn[3] = {H, H, I};
@@ -1020,25 +1028,30 @@ struct GpuGraph {
         if (submit) eng.vk.submit_batch();  // after launch: the workers already compute while the driver submits
         eng.pool.wait();
         cpu_aq.resize(aoff[nj] * nbI);
-        for (size_t a = 0; a < aoff[nj]; ++a) quantize_row_q8k(cpu_acts.data() + a * I, cpu_aq.data() + a * nbI, I);
+        par((aoff[nj] + QA - 1) / QA, [&](size_t id) {
+            for (size_t a = id * QA, e = std::min(aoff[nj], a + QA); a < e; ++a)
+                quantize_row_q8k(cpu_acts.data() + a * I, cpu_aq.data() + a * nbI, I);
+        });
         eng.pool.launch(H / RD, [&](size_t id) {
             thread_local RowDot rd;
             thread_local std::vector<const BlockQ8K*> ys;
-            thread_local std::vector<float> s;
+            thread_local std::vector<float> s, acc;
             const uint32_t r0 = (uint32_t)id * RD;
+            acc.assign((size_t)B * RD, 0.0f);
             for (size_t j = 0; j < nj; ++j) {
                 const auto& jb = cpu_jobs[j];
                 const size_t nt = jb.toks.size();
                 ys.resize(nt); s.resize(nt);
                 for (size_t i = 0; i < nt; ++i) ys[i] = cpu_aq.data() + (aoff[j] + i) * nbI;
-                for (uint32_t r = r0; r < r0 + RD; ++r) {
-                    row_dots(rd, 2, jb.e, r, ys.data(), nt, s.data());
-                    for (size_t i = 0; i < nt; ++i) cpu_out[(size_t)jb.toks[i].first * H + r] += jb.toks[i].second * s[i];
+                for (uint32_t r = 0; r < RD; ++r) {
+                    row_dots(rd, 2, jb.e, r0 + r, ys.data(), nt, s.data());
+                    for (size_t i = 0; i < nt; ++i) acc[(size_t)jb.toks[i].first * RD + r] += jb.toks[i].second * s[i];
                 }
             }
+            for (uint32_t bt = 0; bt < B; ++bt) std::memcpy(dst + (size_t)bt * H + r0, acc.data() + (size_t)bt * RD, RD * sizeof(float));
+            _mm_sfence();
         });
         eng.pool.wait();
-        std::memcpy(dst, cpu_out.data(), cpu_out.size() * sizeof(float));
     }
 
     // Host side of a host_sync decode token, after its submit: per MoE layer, wait for the GPU's
