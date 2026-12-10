@@ -14,7 +14,6 @@
 // Q.K in int8: q is quantized per 32-dim block (lane s owns block s) and dotted with the raw
 // Q4_64 nibbles of K via dotPacked4x8EXT (even/odd dims split by mask, same as quant_x_q8):
 //   score_part = dk * (dq * dot(q8, nib) - 8 * dq * sum(q8))
-// K stays packed in LDS (4 words + 1 scale per lane per position instead of 32 floats).
 // P.V stays fp32; lane s owns dims i*32 + s*4 + c (interleaved: bank-conflict-free LDS reads).
 //
 // Q4_64 KV layout per (layer, k/v, pos, kv_head): 4 blocks of 64 dims * 9 uint32 = 36 uint32 (144 bytes)
@@ -42,7 +41,8 @@ layout(push_constant) uniform PC {
 #define TK 16u
 #define NM 0x0F0F0F0Fu
 
-shared uvec4 s_kq[TK * 8u];   // [pos_in_tile * 8 + block32]: 32 K nibbles
+shared uvec4 s_kq[TK * 8u];
+shared uvec4 s_kh[TK * 8u];
 shared float s_kd[TK * 8u];   // matching K scale
 shared vec4  s_v[TK * 64u];   // [pos_in_tile * 64 + dim / 4]
 
@@ -83,11 +83,15 @@ void prep_q(uint btc, uint pos, uint qh, uint s, out uvec4 wa, out uvec4 wb, out
     qc = 8.0 * d * float(qs);
 }
 
-int qk_dot(uvec4 wa, uvec4 wb, uvec4 kw) {
-    return dotPacked4x8EXT(int(wa.x), int(kw.x & NM)) + dotPacked4x8EXT(int(wa.y), int((kw.x >> 4u) & NM))
-         + dotPacked4x8EXT(int(wa.z), int(kw.y & NM)) + dotPacked4x8EXT(int(wa.w), int((kw.y >> 4u) & NM))
-         + dotPacked4x8EXT(int(wb.x), int(kw.z & NM)) + dotPacked4x8EXT(int(wb.y), int((kw.z >> 4u) & NM))
-         + dotPacked4x8EXT(int(wb.z), int(kw.w & NM)) + dotPacked4x8EXT(int(wb.w), int((kw.w >> 4u) & NM));
+int qk_dot(uvec4 wa, uvec4 wb, uvec4 kl, uvec4 kh) {
+    int r = dotPacked4x8AccSatEXT(int(wa.x), int(kl.x), 0);
+    r = dotPacked4x8AccSatEXT(int(wa.y), int(kh.x), r);
+    r = dotPacked4x8AccSatEXT(int(wa.z), int(kl.y), r);
+    r = dotPacked4x8AccSatEXT(int(wa.w), int(kh.y), r);
+    r = dotPacked4x8AccSatEXT(int(wb.x), int(kl.z), r);
+    r = dotPacked4x8AccSatEXT(int(wb.y), int(kh.z), r);
+    r = dotPacked4x8AccSatEXT(int(wb.z), int(kl.w), r);
+    return dotPacked4x8AccSatEXT(int(wb.w), int(kh.w), r);
 }
 
 void main() {
@@ -147,28 +151,32 @@ void main() {
                 uint wo = bo + 1u + (b & 1u) * 4u;
                 kw = uvec4(kv_u32[wo], kv_u32[wo + 1u], kv_u32[wo + 2u], kv_u32[wo + 3u]);
             }
-            s_kq[t] = kw;
+            s_kq[t] = kw & NM;
+            s_kh[t] = (kw >> 4u) & NM;
             s_kd[t] = kd;
         }
         barrier();
 
-        // 2. Scores for both rows, then one online-softmax rescale per tile.
-        float sa[TK], sb[TK];
-        float mna = ma, mnb = mb;
         [[unroll]] for (uint ki = 0u; ki < TK; ++ki) {
-            uvec4 kw = s_kq[ki * 8u + s];
+            uvec4 kl = s_kq[ki * 8u + s], kh = s_kh[ki * 8u + s];
             float kd = s_kd[ki * 8u + s];
-            sa[ki] = subgroupClusteredAdd(kd * (qda * float(qk_dot(qa0, qa1, kw)) - qca), 8u);
-            sb[ki] = subgroupClusteredAdd(kd * (qdb * float(qk_dot(qb0, qb1, kw)) - qcb), 8u);
-            if (k0 + ki <= posa) mna = max(mna, sa[ki]);
-            if (k0 + ki <= posb) mnb = max(mnb, sb[ki]);
-        }
-        float ca = exp(ma - mna), cb = exp(mb - mnb);
-        la *= ca; lb *= cb;
-        [[unroll]] for (uint i = 0u; i < 8u; ++i) { acca[i] *= ca; accb[i] *= cb; }
-        [[unroll]] for (uint ki = 0u; ki < TK; ++ki) {
-            float pa = (k0 + ki <= posa) ? exp(sa[ki] - mna) : 0.0;
-            float pb = (k0 + ki <= posb) ? exp(sb[ki] - mnb) : 0.0;
+            float sa = subgroupClusteredAdd(kd * (qda * float(qk_dot(qa0, qa1, kl, kh)) - qca), 8u);
+            float sb = subgroupClusteredAdd(kd * (qdb * float(qk_dot(qb0, qb1, kl, kh)) - qcb), 8u);
+            bool oka = k0 + ki <= posa, okb = k0 + ki <= posb;
+            if (oka && sa > ma + 8.0) {
+                float c = exp(ma - sa);
+                la *= c;
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) acca[i] *= c;
+                ma = sa;
+            }
+            if (okb && sb > mb + 8.0) {
+                float c = exp(mb - sb);
+                lb *= c;
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) accb[i] *= c;
+                mb = sb;
+            }
+            float pa = oka ? exp(sa - ma) : 0.0;
+            float pb = okb ? exp(sb - mb) : 0.0;
             la += pa; lb += pb;
             [[unroll]] for (uint i = 0u; i < 8u; ++i) {
                 vec4 vv = s_v[ki * 64u + i * 8u + s];
@@ -176,7 +184,6 @@ void main() {
                 accb[i] += pb * vv;
             }
         }
-        ma = mna; mb = mnb;
         barrier();
     }
 
