@@ -1,0 +1,8 @@
+<|im_start|>user
+Pick a number.<|im_end|>
+<|im_start|>assistant
+I pick 7.<|im_end|>
+<|im_start|>user
+Double it.<|im_end|>
+<|im_start|>assistant
+<think>

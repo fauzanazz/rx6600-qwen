@@ -1,0 +1,6 @@
+<|im_start|>user
+first<|im_end|>
+<|im_start|>user
+second<|im_end|>
+<|im_start|>assistant
+<think>

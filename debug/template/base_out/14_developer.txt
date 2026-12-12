@@ -1,0 +1,6 @@
+<|im_start|>developer
+Answer in JSON only.<|im_end|>
+<|im_start|>user
+pi?<|im_end|>
+<|im_start|>assistant
+<think>

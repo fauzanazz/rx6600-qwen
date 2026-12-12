@@ -32,6 +32,8 @@ q4-code-batch-0)         step q4_code_batch_0         $Q4M debug/ppl/base_q4_cod
 q4-code-seq-015)         step q4_code_seq_015         $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  0.15 1 ;;
 q4-code-seq-0)           step q4_code_seq_0           $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  0    1 ;;
 q4-code-batch-i8-015)    step q4_code_batch_i8_015    $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  0.15 0 int8 ;;
+q4-wiki-batch-mix-015)   step q4_wiki_batch_mix_015   $Q4M debug/ppl/base_q4_wiki_f16.bin debug/ppl/wikitext_test.txt 0.15 0 mixed ;;
+q4-code-batch-mix-015)   step q4_code_batch_mix_015   $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  0.15 0 mixed ;;
 q4-code-batch-i8-0)      step q4_code_batch_i8_0      $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  0    0 int8 ;;
 q4-wiki-cfg)             step q4_wiki_${TAG:?set TAG}  $Q4M debug/ppl/base_q4_wiki_f16.bin debug/ppl/wikitext_test.txt ${THR:-0.12} 0 ${PREC:-} ;;
 q4-code-cfg)             step q4_code_${TAG:?set TAG}  $Q4M debug/ppl/base_q4_code_f16.bin debug/ppl/code_corpus.txt  ${THR:-0.12} 0 ${PREC:-} ;;

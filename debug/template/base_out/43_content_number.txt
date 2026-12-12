@@ -1,0 +1,11 @@
+<|im_start|>user
+hi<|im_end|>
+<|im_start|>assistant
+ans<|im_end|>
+<|im_start|>user
+multiline
+
+content
+with	tabs<|im_end|>
+<|im_start|>assistant
+<think>

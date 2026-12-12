@@ -1,0 +1,8 @@
+<|im_start|>user
+hi<|im_end|>
+<|im_start|>assistant
+padded answer<|im_end|>
+<|im_start|>user
+next<|im_end|>
+<|im_start|>assistant
+<think>
