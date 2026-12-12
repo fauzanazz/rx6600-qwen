@@ -1,0 +1,83 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufIn  { float inp[]; };
+layout(std430, binding = 1)           buffer BufSt  { float st[]; };
+layout(std430, binding = 2) readonly  buffer BufPar { float par[]; };
+layout(std430, binding = 3) writeonly buffer BufOut { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint st_off;
+    uint par_off;
+    uint z_off;
+    uint ab_off;
+    float rms_eps;
+    uint ssm_a_neg_exp;
+} pc;
+
+shared float sq[128];
+shared float sk[128];
+shared float sh[8];
+
+void main() {
+    uint vh = gl_WorkGroupID.x;
+    uint j  = gl_LocalInvocationID.x;
+    uint kh = vh & 15u;
+
+    float qv = inp[kh * 128u + j];
+    float kv = inp[2048u + kh * 128u + j];
+
+    float q2 = subgroupAdd(qv * qv);
+    if (subgroupElect()) sh[gl_SubgroupID] = q2;
+    barrier();
+    float qsum = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) qsum += sh[s];
+    sq[j] = qv * inversesqrt(qsum + 1e-6) * inversesqrt(128.0);
+    barrier();
+
+    float k2 = subgroupAdd(kv * kv);
+    if (subgroupElect()) sh[gl_SubgroupID] = k2;
+    barrier();
+    float ksum = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) ksum += sh[s];
+    sk[j] = kv * inversesqrt(ksum + 1e-6);
+    barrier();
+
+    float alpha    = inp[pc.ab_off + 32u + vh];
+    float beta_raw = inp[pc.ab_off + vh];
+    float beta     = 1.0 / (1.0 + exp(-beta_raw));
+    float a_raw    = par[pc.par_off + vh];
+    float a_coeff  = (pc.ssm_a_neg_exp != 0u) ? a_raw : -exp(a_raw);
+    float xsp      = alpha + par[pc.par_off + 32u + vh];
+    float sp       = (xsp > 20.0) ? xsp : log(1.0 + exp(xsp));
+    float decay    = exp(a_coeff * sp);
+
+    uint sbase = pc.st_off + vh * 16384u;
+    float sv[128];
+    for (uint i = 0u; i < 128u; ++i) sv[i] = st[sbase + i * 128u + j];
+    float kv_mem = 0.0;
+    for (uint i = 0u; i < 128u; ++i) kv_mem += sv[i] * sk[i];
+    kv_mem *= decay;
+
+    float vh_in = inp[4096u + vh * 128u + j];
+    float delta = (vh_in - kv_mem) * beta;
+
+    float oh = 0.0;
+    for (uint i = 0u; i < 128u; ++i) {
+        float v = sv[i] * decay + sk[i] * delta;
+        st[sbase + i * 128u + j] = v;
+        oh += v * sq[i];
+    }
+
+    float o2 = subgroupAdd(oh * oh);
+    if (subgroupElect()) sh[gl_SubgroupID] = o2;
+    barrier();
+    float osum = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) osum += sh[s];
+    float inv = inversesqrt(osum / 128.0 + pc.rms_eps);
+    float zv  = inp[pc.z_off + vh * 128u + j];
+    float zn  = par[pc.par_off + 64u + j];
+    outv[vh * 128u + j] = zn * (oh * inv) / (1.0 + exp(-zv));
+}

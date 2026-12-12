@@ -1,0 +1,124 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufMoe   { uint moe[]; };
+layout(std430, binding = 3) writeonly buffer BufY    { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, slot_stride, up_rel_off, K_use, B, pad0, pad1;
+} pc;
+
+#include "iq4nl_values.glsl"
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint ld32(uint bo) {
+    uint i = bo >> 2u, s = (bo & 3u) * 8u;
+    uint lo = w[i] >> s;
+    return (s == 0u) ? lo : (lo | (w[i + 1u] << (32u - s)));
+}
+
+#define TN 32u
+#define KS 256u
+
+shared uint s_bt[TN];
+shared uint s_k[TN];
+shared uvec4 sXq[(KS / 4u) * 8u];
+shared vec4  sXd[(KS / 32u) * 8u];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.y;
+    uint n0 = gl_WorkGroupID.z * TN;
+
+    uint cnt = moe[slot];
+    if (cnt <= n0) return;
+    uint tn = min(TN, cnt - n0);
+    if (lid < tn) { uint e = moe[256u + slot * pc.B + n0 + lid]; s_bt[lid] = e >> 3u; s_k[lid] = e & 7u; }
+    barrier();
+    uint xq_off = 256u + 512u * pc.B;
+    uint xd_off = xq_off + pc.B * (pc.K >> 2u);
+
+    uint mat = lid & 1u;
+    uint kh  = (lid >> 1u) & 1u;
+    uint row = gl_WorkGroupID.x * 32u + (lid >> 2u);
+    bool row_ok = row < pc.M;
+    uint nb = pc.K >> 8u;
+    uint rowoff = slot * pc.slot_stride + mat * pc.up_rel_off + min(row, pc.M - 1u) * nb * 136u;
+
+    vec4 acc[8];
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] = vec4(0.0);
+
+    for (uint kk0 = 0u; kk0 < pc.K; kk0 += KS) {
+        for (uint i = lid; i < (KS / 4u) * tn; i += 128u) {
+            uint t = i / (KS / 4u), kg = i - t * (KS / 4u);
+            uint v = moe[xq_off + s_bt[t] * (pc.K >> 2u) + (kk0 >> 2u) + kg];
+            sXq[kg * 8u + (t >> 2u)][t & 3u] = v;
+        }
+        for (uint i = lid; i < (KS / 32u) * tn; i += 128u) {
+            uint t = i / (KS / 32u), kb = i - t * (KS / 32u);
+            sXd[kb * 8u + (t >> 2u)][t & 3u] = uintBitsToFloat(moe[xd_off + s_bt[t] * (pc.K >> 5u) + (kk0 >> 5u) + kb]);
+        }
+        barrier();
+
+        for (uint i2 = 0u; i2 < KS / 64u; ++i2) {
+            uint sb = 2u * i2 + kh;
+            uint k   = kk0 + sb * 32u;
+            uint bo  = rowoff + (k >> 8u) * 136u;
+            uint sub = (k >> 5u) & 7u;
+            float d  = unpackHalf2x16(ld32(bo)).x;
+            uint scb = read_u8(bo + 4u + (sub >> 1u));
+            uint sch = ld32(bo + 2u) & 0xFFFFu;
+            uint nib4 = ((sub & 1u) == 0u) ? (scb & 0xFu) : (scb >> 4u);
+            uint ls = nib4 | (((sch >> (2u * sub)) & 3u) << 4u);
+            float db = d * float(int(ls) - 32);
+            uint qbase = bo + 8u + sub * 16u;
+            uint q0 = ld32(qbase);
+            uint q1 = ld32(qbase + 4u);
+            uint q2 = ld32(qbase + 8u);
+            uint q3 = ld32(qbase + 12u);
+            uint wq[8];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                uint qw = (j == 0u) ? q0 : (j == 1u) ? q1 : (j == 2u) ? q2 : q3;
+                uint lo = 0u, hi = 0u;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    uint qb = (qw >> (8u * b)) & 0xFFu;
+                    lo |= (uint(kvalues_iq4nl[qb & 0xFu]) & 0xFFu) << (8u * b);
+                    hi |= (uint(kvalues_iq4nl[qb >> 4u]) & 0xFFu) << (8u * b);
+                }
+                wq[j] = lo;
+                wq[j + 4u] = hi;
+            }
+            [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+                if (t4 * 4u < tn) {
+                    ivec4 si = ivec4(0);
+                    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                        uvec4 xv = sXq[(sb * 8u + j) * 8u + t4];
+                        int wj = int(wq[j]);
+                        si += ivec4(dotPacked4x8EXT(wj, int(xv.x)), dotPacked4x8EXT(wj, int(xv.y)),
+                                    dotPacked4x8EXT(wj, int(xv.z)), dotPacked4x8EXT(wj, int(xv.w)));
+                    }
+                    acc[t4] += (db * sXd[sb * 8u + t4]) * vec4(si);
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) acc[t4] += subgroupShuffleXor(acc[t4], 2u);
+    [[unroll]] for (uint t4 = 0u; t4 < 8u; ++t4) {
+        vec4 up = subgroupShuffleXor(acc[t4], 1u);
+        if (mat == 0u && kh == 0u && row_ok) {
+            [[unroll]] for (uint c4 = 0u; c4 < 4u; ++c4) {
+                uint t = t4 * 4u + c4;
+                if (t < tn) {
+                    float gv = acc[t4][c4];
+                    y[(s_bt[t] * 8u + s_k[t]) * pc.M + row] = (gv / (1.0 + exp(-gv))) * up[c4];
+                }
+            }
+        }
+    }
+}

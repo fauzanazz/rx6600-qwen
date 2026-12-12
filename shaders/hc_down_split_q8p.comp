@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer BufP { float partout[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint w_off_bytes;
+    uint x_stride;
+    uint split;
+    uint chunk_blocks;
+    uint pad0;
+    uint w_bytes;
+} pc;
+
+uint read_u32u(uint bo) {
+    uint wi = bo >> 2u;
+    if ((bo & 3u) == 0u) return w[wi];
+    return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
+}
+
+vec4 dequant4(uint qw, float d) {
+    int q0 = bitfieldExtract(int(qw), 0, 8);
+    int q1 = bitfieldExtract(int(qw), 8, 8);
+    int q2 = bitfieldExtract(int(qw), 16, 8);
+    int q3 = bitfieldExtract(int(qw), 24, 8);
+    return vec4(float(q0), float(q1), float(q2), float(q3)) * d;
+}
+
+float blk(uint row_base, uint nb, uint ib, uint qi, uint bt) {
+    float d = unpackHalf2x16(read_u32u(row_base + ib * 2u)).x;
+    uint qw = w[row_base / 4u + nb / 2u + ib * 8u + qi];
+    vec4 xv = x[(bt * pc.x_stride + ib * 32u + qi * 4u) >> 2u];
+    return dot(dequant4(qw, d), xv);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vsub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint item = gl_WorkGroupID.x * 4u + vsub;
+    uint row = item % pc.M;
+    uint sp = item / pc.M;
+    bool valid = sp < pc.split;
+    uint bt = gl_WorkGroupID.y;
+    uint part = lane >> 3u;
+    uint qi = lane & 7u;
+    uint nb = pc.K >> 5u;
+    uint row_base = pc.w_off_bytes + row * nb * 34u;
+    uint ib0 = sp * pc.chunk_blocks;
+    uint ib1 = min(nb, ib0 + pc.chunk_blocks);
+
+    float sum = 0.0;
+    // 4 steps per iteration keep more loads in flight; summation order unchanged
+    uint ib = ib0 + part;
+    for (; ib + 12u < ib1; ib += 16u) {
+        [[unroll]] for (uint u = 0u; u < 4u; ++u) sum += blk(row_base, nb, ib + 4u * u, qi, bt);
+    }
+    for (; ib < ib1; ib += 4u) sum += blk(row_base, nb, ib, qi, bt);
+
+    float tot = subgroupClusteredAdd(sum, 32u);
+    if (lane == 0u && valid) partout[(bt * pc.split + sp) * pc.M + row] = tot;
+}

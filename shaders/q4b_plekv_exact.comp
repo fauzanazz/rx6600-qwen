@@ -1,0 +1,36 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufKeyW { uint keyw[]; };
+layout(std430, binding = 1) readonly buffer BufValW { uint valw[]; };
+layout(std430, binding = 2) readonly buffer BufX { float x[]; };
+layout(std430, binding = 3) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, key_rows, pad;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint tok = gl_WorkGroupID.y;
+    if (row >= pc.M || tok >= pc.B) return;
+    uint tid = gl_LocalInvocationID.x;
+    bool is_key = row < pc.key_rows;
+    uint wrow = is_key ? row : row - pc.key_rows;
+    uint row_base = wrow * pc.K * 2u;
+
+    float sum = 0.0;
+    for (uint i = tid; i < pc.K; i += 32u) {
+        uint byte = row_base + i * 2u;
+        uint u = ((is_key ? keyw[byte >> 2u] : valw[byte >> 2u]) >> ((byte & 3u) * 8u)) & 0xFFFFu;
+        sum += uintBitsToFloat(u << 16u) * x[tok * pc.x_stride + i];
+    }
+    float tot = subgroupClusteredAdd(sum, 32u);
+    if (tid == 0u) {
+        uint yi = tok * pc.y_stride + row;
+        if (pc.add_mode != 0u) y[yi] += tot;
+        else y[yi] = tot;
+    }
+}

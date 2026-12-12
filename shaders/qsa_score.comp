@@ -1,0 +1,53 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QPrep { float qprep[]; };
+layout(std430, binding = 1) readonly buffer PooledKeys { uint pooled[]; };
+layout(std430, binding = 2) writeonly buffer Scores { float scores[]; };
+layout(std430, binding = 3) readonly buffer Dummy { uint dummy[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint pool_cap;
+    uint pool_pairs;
+    uint score_stride;
+} pc;
+
+void main() {
+    uint pair = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (pair >= pc.pool_pairs) return;
+    uint bt = gl_WorkGroupID.y;
+    uint pos = pc.pos0 + bt;
+    uint nvis = (pos + 1u) >> 2u;
+    uint p0 = pair * 2u;
+    uint p1 = p0 + 1u;
+    if (p0 >= nvis) return;
+
+    float dot0[4];
+    float dot1[4];
+    for (uint h = 0u; h < 4u; ++h) {
+        dot0[h] = 0.0;
+        dot1[h] = 0.0;
+    }
+    uint qb = bt * 512u;
+    for (uint d = 0u; d < 128u; ++d) {
+        vec2 kk = unpackHalf2x16(pooled[d * pc.pool_pairs + pair]);
+        for (uint h = 0u; h < 4u; ++h) {
+            float q = qprep[qb + h * 128u + d];
+            dot0[h] += q * kk.x;
+            dot1[h] += q * kk.y;
+        }
+    }
+    float sum0 = 0.0;
+    float sum1 = 0.0;
+    for (uint h = 0u; h < 4u; ++h) {
+        sum0 += max(dot0[h], 0.0);
+        sum1 += max(dot1[h], 0.0);
+    }
+    float score0 = sum0 * 0.08838834764831845;
+    float score1 = sum1 * 0.08838834764831845;
+    uint outb = bt * pc.score_stride;
+    if (p0 < pc.pool_cap && p0 < pc.score_stride) scores[outb + p0] = score0;
+    if (p1 < nvis && p1 < pc.pool_cap && p1 < pc.score_stride) scores[outb + p1] = score1;
+}

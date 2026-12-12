@@ -1,0 +1,28 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufXn { float xn[]; };
+layout(std430, binding = 1) readonly buffer BufGate { float gate[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint xn_stride;
+    uint gate_stride;
+    uint y_stride;
+    uint compact_rows;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= 2048u) return;
+    uint bt = gl_WorkGroupID.y;
+    float acc = 0.0;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint xrow = s * 2048u + i;
+        uint grow = pc.compact_rows != 0u ? i * 4u + s : xrow;
+        float g = gate[bt * pc.gate_stride + grow];
+        acc += xn[bt * pc.xn_stride + xrow] / (1.0 + exp(-g));
+    }
+    y[bt * pc.y_stride + i] = acc * 0.25;
+}

@@ -18,18 +18,30 @@
 #include <ws2tcpip.h>
 #endif
 
+#include "gguf.hpp"
+#ifndef Q35_CHAT_TEMPLATE_ONLY
 #include "qwen35_engine.hpp"
+#endif
 
 namespace q35 {
 
 struct ToolCall {
     std::string name;
     std::string arguments;
+    std::string id;
+    bool has_id = false;
+    bool direct = false;
+    bool args_present = false;
 };
 
 struct ChatMessage {
     std::string role;
     std::string content;
+    std::string content_raw;
+    std::string reasoning_content_raw;
+    std::string reasoning_raw;
+    std::string tool_call_id;
+    bool has_tool_call_id = false;
     std::vector<ToolCall> tool_calls;
 };
 
@@ -42,7 +54,16 @@ struct ChatRequest {
     float top_p = 0.95f;
     float repeat_penalty = 1.0f;
     bool stream = false;
+    bool has_enable_thinking = false;
+    std::string enable_thinking_raw;
+    bool has_reasoning_effort = false;
+    bool effort_from_toplevel = false;
+    std::string reasoning_effort_raw;
+    bool has_preserve_thinking = false;
+    std::string preserve_thinking_raw;
+    std::vector<std::pair<std::string, std::string>> template_kwargs;
 };
+
 
 inline std::string json_escape(const std::string& s) {
     std::string out;
@@ -220,6 +241,26 @@ struct MiniJson {
             else if (key == "top_p") req.top_p = (float)parse_number();
             else if (key == "repeat_penalty" || key == "repetition_penalty") req.repeat_penalty = (float)parse_number();
             else if (key == "stream") req.stream = parse_bool();
+            else if (key == "enable_thinking") { req.has_enable_thinking = true; req.enable_thinking_raw = parse_raw(); }
+            else if (key == "reasoning_effort") {
+                req.has_reasoning_effort = true;
+                req.effort_from_toplevel = true;
+                req.reasoning_effort_raw = parse_raw();
+            }
+            else if (key == "preserve_thinking") { req.has_preserve_thinking = true; req.preserve_thinking_raw = parse_raw(); }
+            else if (key == "chat_template_kwargs") {
+                ws();
+                if (consume('{')) {
+                    while (i < s.size()) {
+                        ws();
+                        if (consume('}')) break;
+                        std::string kk = parse_string();
+                        consume(':');
+                        req.template_kwargs.push_back({kk, parse_raw()});
+                        consume(',');
+                    }
+                } else skip_value();
+            }
             else if (key == "messages") {
                 if (consume('[')) {
                     while (i < s.size()) {
@@ -233,7 +274,24 @@ struct MiniJson {
                                 std::string mk = parse_string();
                                 consume(':');
                                 if (mk == "role") m.role = parse_string();
-                                else if (mk == "content") m.content = parse_content_field();
+                                else if (mk == "content") {
+                                    ws();
+                                    size_t vstart = i;
+                                    m.content = parse_content_field();
+                                    m.content_raw = s.substr(vstart, i - vstart);
+                                }
+                                else if (mk == "reasoning_content" || mk == "reasoning") {
+                                    ws();
+                                    size_t vstart = i;
+                                    skip_value();
+                                    std::string& dst = (mk == "reasoning_content") ? m.reasoning_content_raw : m.reasoning_raw;
+                                    dst = s.substr(vstart, i - vstart);
+                                }
+                                else if (mk == "tool_call_id") {
+                                    ws();
+                                    if (i < s.size() && s[i] == '"') { m.tool_call_id = parse_string(); m.has_tool_call_id = true; }
+                                    else skip_value();
+                                }
                                 else if (mk == "tool_calls") {
                                     ws();
                                     if (consume('[')) {
@@ -242,14 +300,23 @@ struct MiniJson {
                                             if (consume(']')) break;
                                             if (consume('{')) {
                                                 ToolCall tc;
+                                                bool fn_seen = false;
+                                                std::string direct_name, direct_args;
+                                                bool has_direct_name = false, has_direct_args = false;
                                                 while (i < s.size()) {
                                                     ws();
                                                     if (consume('}')) break;
                                                     std::string tk = parse_string();
                                                     consume(':');
-                                                    if (tk == "function") {
+                                                    if (tk == "id") {
+                                                        ws();
+                                                        if (i < s.size() && s[i] == '"') { tc.id = parse_string(); tc.has_id = true; }
+                                                        else skip_value();
+                                                    }
+                                                    else if (tk == "function") {
                                                         ws();
                                                         if (consume('{')) {
+                                                            fn_seen = true;
                                                             while (i < s.size()) {
                                                                 ws();
                                                                 if (consume('}')) break;
@@ -258,16 +325,28 @@ struct MiniJson {
                                                                 if (fk == "name") tc.name = parse_string();
                                                                 else if (fk == "arguments") {
                                                                     ws();
+                                                                    tc.args_present = true;
                                                                     if (i < s.size() && s[i] == '"') tc.arguments = parse_string();
                                                                     else tc.arguments = parse_raw();
                                                                 }
                                                                 else skip_value();
                                                                 consume(',');
                                                             }
-                                                        }
+                                                        } else skip_value();
+                                                    }
+                                                    else if (tk == "name") { direct_name = parse_string(); has_direct_name = true; }
+                                                    else if (tk == "arguments") {
+                                                        ws();
+                                                        has_direct_args = true;
+                                                        if (i < s.size() && s[i] == '"') direct_args = parse_string();
+                                                        else direct_args = parse_raw();
                                                     }
                                                     else skip_value();
                                                     consume(',');
+                                                }
+                                                if (!fn_seen) {
+                                                    if (has_direct_name) { tc.name = direct_name; tc.direct = true; }
+                                                    if (has_direct_args) { tc.arguments = direct_args; tc.args_present = true; }
                                                 }
                                                 if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
                                             } else skip_value();
@@ -524,7 +603,11 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
             txt = (last_query != SIZE_MAX && mi > last_query)
                 ? "assistant\n<think>\n" + reasoning + "\n</think>\n\n" + content
                 : "assistant\n" + content;
-            if (!m.tool_calls.empty()) txt += render_tool_calls_xml(m.tool_calls, !trim_copy(content).empty());
+            if (!m.tool_calls.empty()) {
+                std::vector<ToolCall> wrapped;
+                for (const auto& tc : m.tool_calls) if (!tc.direct) wrapped.push_back(tc);
+                if (!wrapped.empty()) txt += render_tool_calls_xml(wrapped, !trim_copy(content).empty());
+            }
         } else {
             txt = m.role + "\n" + content;
         }
@@ -536,6 +619,410 @@ inline std::vector<int32_t> build_qwen35_chat_tokens(const GgufFile& gguf, const
     append_text("assistant\n<think>\n");
     return out;
 }
+
+inline bool json_raw_string(const std::string& raw, std::string& out) {
+    std::string t = trim_copy(raw);
+    if (t.size() < 2 || t[0] != '"') return false;
+    MiniJson p{t};
+    out = p.parse_string();
+    return true;
+}
+
+inline std::string q4_value_str(const std::string& raw) {
+    std::string t = trim_copy(raw);
+    std::string str;
+    if (json_raw_string(t, str)) return str;
+    if (t == "true") return "True";
+    if (t == "false") return "False";
+    if (t == "null") return "None";
+    return t;
+}
+
+struct Q4ContentOut { std::string text; std::string error; };
+
+inline Q4ContentOut render_q4_part_list(const std::string& raw, bool reasoning) {
+    Q4ContentOut out;
+    MiniJson p{raw};
+    if (!p.consume('[')) { out.error = "bad parts"; return out; }
+    while (p.i < raw.size()) {
+        p.ws();
+        if (p.consume(']')) break;
+        p.ws();
+        size_t vstart = p.i;
+        p.skip_value();
+        std::string item = raw.substr(vstart, p.i - vstart);
+        char c0 = item.empty() ? '\0' : item[0];
+        if (c0 == '"') {
+            std::string str;
+            json_raw_string(item, str);
+            out.text += str;
+        } else if (c0 == '{') {
+            std::string type, text;
+            bool has_type = false, has_text = false;
+            MiniJson obj{item};
+            if (obj.consume('{')) {
+                while (obj.i < item.size()) {
+                    obj.ws();
+                    if (obj.consume('}')) break;
+                    std::string k = obj.parse_string();
+                    obj.consume(':');
+                    obj.ws();
+                    if (k == "type" && obj.i < item.size() && item[obj.i] == '"') { type = obj.parse_string(); has_type = true; }
+                    else if (k == "text" && obj.i < item.size() && item[obj.i] == '"') { text = obj.parse_string(); has_text = true; }
+                    else obj.skip_value();
+                    obj.consume(',');
+                }
+            }
+            if (reasoning) {
+                if (!has_type || type == "text") {
+                    if (has_text) out.text += text;
+                } else {
+                    out.text += tojson_normalize(item);
+                }
+            } else {
+                if (has_type && type == "text") {
+                    if (has_text) out.text += text;
+                } else if (has_type && (type == "image" || type == "image_url")) {
+                    out.text += "<|vision_start|><|image_pad|><|vision_end|>";
+                } else if (has_type && (type == "video" || type == "video_url")) {
+                    out.text += "<|vision_start|><|video_pad|><|vision_end|>";
+                } else if (has_type && (type == "audio" || type == "audio_url")) {
+                    out.text += "<|audio_start|><|audio_pad|><|audio_end|>";
+                } else {
+                    out.error = "Unexpected content part type " + (has_type ? type : std::string("None")) +
+                                ". Supported types are text, image, image_url, video, video_url, audio and audio_url.";
+                    return out;
+                }
+            }
+        } else if (!item.empty() && item != "null") {
+            out.text += tojson_normalize(item);
+        }
+        p.consume(',');
+    }
+    return out;
+}
+
+inline Q4ContentOut render_q4_value(const std::string& raw0, bool reasoning) {
+    Q4ContentOut out;
+    std::string raw = trim_copy(raw0);
+    if (raw.empty() || raw == "null") return out;
+    if (raw[0] == '"') {
+        std::string str;
+        json_raw_string(raw, str);
+        out.text = str;
+        return out;
+    }
+    if (raw[0] == '[') return render_q4_part_list(raw, reasoning);
+    out.text = tojson_normalize(raw);
+    return out;
+}
+
+struct Q4Prompt {
+    std::string text;
+    std::string error;
+    std::string effort;
+    size_t sys_bytes = 0;
+};
+
+inline bool q4_parse_args_strict(const std::string& js, std::vector<ArgField>& out) {
+    std::string t = trim_copy(js);
+    if (t.empty() || t[0] != '{') return false;
+    MiniJson p{t};
+    if (!p.consume('{')) return false;
+    while (p.i < t.size()) {
+        p.ws();
+        if (p.consume('}')) {
+            p.ws();
+            return p.i >= t.size();
+        }
+        if (p.i >= t.size() || t[p.i] != '"') return false;
+        std::string k = p.parse_string();
+        p.consume(':');
+        p.ws();
+        ArgField f;
+        f.key = k;
+        if (p.i < t.size() && t[p.i] == '"') { f.is_string = true; f.str = p.parse_string(); }
+        else f.raw = p.parse_raw();
+        out.push_back(std::move(f));
+        p.consume(',');
+    }
+    return false;
+}
+
+inline std::string render_q4_tool_xml(const ToolCall& tc, std::string& err) {
+    std::string x = "<tool_call>\n<function=" + tc.name + ">\n";
+    if (tc.args_present) {
+        std::string at = trim_copy(tc.arguments);
+        if (!at.empty()) {
+            std::vector<ArgField> fields;
+            if (!q4_parse_args_strict(tc.arguments, fields)) {
+                err = "Unexpected argument types. Expected dict.";
+                return x;
+            }
+            for (const auto& f : fields) {
+                x += "<parameter=" + f.key + ">\n";
+                x += f.is_string ? f.str : tojson_normalize(f.raw);
+                x += "\n</parameter>\n";
+            }
+        }
+    }
+    x += "</function>\n</tool_call>";
+    return x;
+}
+
+inline std::string render_q4_tool_spec(const std::string& raw0) {
+    std::string raw = trim_copy(raw0);
+    std::string type_str, fn_raw;
+    bool has_type = false, has_fn = false;
+    if (!raw.empty() && raw[0] == '{') {
+        MiniJson p{raw};
+        if (p.consume('{')) {
+            while (p.i < raw.size()) {
+                p.ws();
+                if (p.consume('}')) break;
+                std::string k = p.parse_string();
+                p.consume(':');
+                p.ws();
+                if (k == "type" && p.i < raw.size() && raw[p.i] == '"') { type_str = p.parse_string(); has_type = true; }
+                else if (k == "function") { fn_raw = p.parse_raw(); has_fn = true; }
+                else p.skip_value();
+                p.consume(',');
+            }
+        }
+    }
+    if (has_type && type_str == "function" && has_fn) return tojson_normalize(raw);
+    if (has_fn) return "{\"type\": \"function\", \"function\": " + tojson_normalize(fn_raw) + "}";
+    return "{\"type\": \"function\", \"function\": " + tojson_normalize(raw) + "}";
+}
+
+inline Q4Prompt render_qwen4_prompt(const ChatRequest& req) {
+    Q4Prompt out;
+
+    bool has_enable = req.has_enable_thinking;
+    std::string enable_raw = req.enable_thinking_raw;
+    bool has_effort = false;
+    std::string effort_raw;
+    bool has_preserve = req.has_preserve_thinking;
+    std::string preserve_raw = req.preserve_thinking_raw;
+    for (const auto& kv : req.template_kwargs) {
+        if (kv.first == "enable_thinking") { has_enable = true; enable_raw = kv.second; }
+        else if (kv.first == "reasoning_effort") { has_effort = true; effort_raw = kv.second; }
+        else if (kv.first == "preserve_thinking") { has_preserve = true; preserve_raw = kv.second; }
+    }
+    if (req.has_reasoning_effort) { has_effort = true; effort_raw = req.reasoning_effort_raw; }
+    if (req.has_reasoning_effort && req.effort_from_toplevel) {
+        std::string ev;
+        if (json_raw_string(req.reasoning_effort_raw, ev) && (ev == "off" || ev == "none")) {
+            if (!has_enable) { has_enable = true; enable_raw = "false"; }
+            if (ev == "none") has_effort = false;
+        }
+    }
+
+    int enable_state = 1;
+    std::string enable_err_str;
+    if (has_enable) {
+        std::string t = trim_copy(enable_raw);
+        if (t == "true") enable_state = 1;
+        else if (t == "false") enable_state = 2;
+        else if (t == "null") enable_state = 0;
+        else {
+            enable_state = -1;
+            enable_err_str = q4_value_str(t);
+        }
+    }
+    if (enable_state == -1) {
+        out.error = "Unexpected enable_thinking " + enable_err_str + ". Expected true, false or none.";
+        return out;
+    }
+
+    std::string effort_val;
+    bool effort_set = false;
+    if (has_effort) {
+        std::string t = trim_copy(effort_raw);
+        if (t != "null") {
+            effort_val = q4_value_str(t);
+            effort_set = true;
+        }
+    }
+    if (effort_set && effort_val != "xhigh" && effort_val != "high" && effort_val != "low" && effort_val != "off") {
+        out.error = "Unexpected reasoning effort " + effort_val + ". Supported efforts are xhigh, high, low and off.";
+        return out;
+    }
+
+    std::string effort;
+    if (enable_state == 0) {
+        effort = effort_set ? effort_val : "high";
+    } else if (enable_state == 1) {
+        if (effort_set && effort_val == "off") {
+            out.error = "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.";
+            return out;
+        }
+        effort = effort_set ? effort_val : "high";
+    } else {
+        if (effort_set && effort_val != "off") {
+            out.error = "Conflicting thinking settings: enable_thinking=false with reasoning_effort=" + effort_val + ".";
+            return out;
+        }
+        effort = "off";
+    }
+    out.effort = effort;
+
+    bool preserve = true;
+    if (has_preserve) {
+        std::string t = trim_copy(preserve_raw);
+        if (t == "true" || t == "null" || t.empty()) preserve = true;
+        else if (t == "false") preserve = false;
+        else {
+            out.error = "Unexpected preserve_thinking " + q4_value_str(t) + ". Expected true, false or none.";
+            return out;
+        }
+    }
+
+    const std::vector<ChatMessage>& msgs = req.messages;
+    out.text = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (!req.tools_json.empty()) {
+        out.text += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const auto& t : req.tools_json) {
+            out.text += render_q4_tool_spec(t);
+            out.text += "\n";
+        }
+        out.text += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                    "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+                    "</parameter>\n</function>\n</tool_call>";
+    }
+    out.text += "<|im_end|>\n";
+    out.sys_bytes = out.text.size();
+
+    std::vector<int> order;
+    order.reserve(msgs.size());
+    {
+        std::vector<std::string> call_ids;
+        std::vector<std::pair<long long, int>> pending;
+        bool unresolved = false;
+        auto flush = [&]() {
+            if (!unresolved) {
+                std::stable_sort(pending.begin(), pending.end(),
+                                 [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
+            for (const auto& p : pending) order.push_back((int)p.second);
+            pending.clear();
+            unresolved = false;
+        };
+        auto tool_media_check = [&](const ChatMessage& m) {
+            std::string raw = trim_copy(m.content_raw);
+            if (raw.empty() || raw == "null" || raw[0] == '"') return false;
+            if (raw[0] != '[') return true;
+            MiniJson p{raw};
+            if (!p.consume('[')) return true;
+            while (p.i < raw.size()) {
+                p.ws();
+                if (p.consume(']')) break;
+                p.ws();
+                size_t vstart = p.i;
+                p.skip_value();
+                std::string item = raw.substr(vstart, p.i - vstart);
+                if (!item.empty() && item[0] == '{') {
+                    bool is_text = false;
+                    MiniJson obj{item};
+                    if (obj.consume('{')) {
+                        while (obj.i < item.size()) {
+                            obj.ws();
+                            if (obj.consume('}')) break;
+                            std::string k = obj.parse_string();
+                            obj.consume(':');
+                            obj.ws();
+                            if (k == "type" && obj.i < item.size() && item[obj.i] == '"') {
+                                if (obj.parse_string() == "text") is_text = true;
+                            } else obj.skip_value();
+                            obj.consume(',');
+                        }
+                    }
+                    if (!is_text) return true;
+                } else if (!item.empty() && item[0] != '"') {
+                    return true;
+                }
+                p.consume(',');
+            }
+            return false;
+        };
+        for (size_t mi = 0; mi <= msgs.size(); ++mi) {
+            bool is_tool = mi < msgs.size() && msgs[mi].role == "tool";
+            if (!is_tool) {
+                flush();
+                if (mi < msgs.size()) {
+                    if (msgs[mi].role == "assistant") {
+                        call_ids.clear();
+                        for (const auto& tc : msgs[mi].tool_calls)
+                            if (tc.has_id) call_ids.push_back(tc.id);
+                    }
+                    order.push_back((int)mi);
+                }
+            } else {
+                const ChatMessage& m = msgs[mi];
+                long long pos = -1;
+                if (m.has_tool_call_id) {
+                    for (size_t ci = 0; ci < call_ids.size(); ++ci) {
+                        if (call_ids[ci] == m.tool_call_id) { pos = (long long)ci; break; }
+                    }
+                }
+                bool media = tool_media_check(m);
+                if (pos == -1 || media) unresolved = true;
+                pending.push_back({pos, (int)mi});
+            }
+        }
+    }
+
+    long long last_user = -1;
+    if (!preserve) {
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            if (msgs[order[oi]].role == "user") last_user = (long long)oi;
+        }
+    }
+
+    for (size_t oi = 0; oi < order.size(); ++oi) {
+        const ChatMessage& m = msgs[order[oi]];
+        std::string role = (m.role == "developer") ? "system" : m.role;
+        if (role == "system" || role == "user") {
+            Q4ContentOut c = render_q4_value(m.content_raw, false);
+            if (!c.error.empty()) { out.error = c.error; out.text.clear(); return out; }
+            out.text += "<|im_start|>" + role + "\n" + c.text + "<|im_end|>\n";
+        } else if (role == "assistant") {
+            std::string reasoning;
+            if (!preserve && (long long)oi < last_user) {
+                reasoning = "";
+            } else if (!m.reasoning_content_raw.empty()) {
+                Q4ContentOut r = render_q4_value(m.reasoning_content_raw, true);
+                reasoning = trim_copy(r.text);
+            } else if (!m.reasoning_raw.empty()) {
+                Q4ContentOut r = render_q4_value(m.reasoning_raw, true);
+                reasoning = trim_copy(r.text);
+            }
+            Q4ContentOut c = render_q4_value(m.content_raw, false);
+            if (!c.error.empty()) { out.error = c.error; out.text.clear(); return out; }
+            std::string content = trim_copy(c.text);
+            out.text += "<|im_start|>assistant\n<think>" + reasoning + "</think>" + content;
+            for (const auto& tc : m.tool_calls) {
+                std::string terr;
+                out.text += render_q4_tool_xml(tc, terr);
+                if (!terr.empty()) { out.error = terr; out.text.clear(); return out; }
+            }
+            out.text += "<|im_end|>\n";
+        } else if (role == "tool") {
+            Q4ContentOut c = render_q4_value(m.content_raw, false);
+            if (!c.error.empty()) { out.error = c.error; out.text.clear(); return out; }
+            out.text += "<|im_start|>tool\n" + c.text + "\n<|im_end|>\n";
+        } else {
+            out.error = "Unexpected message role " + m.role + ". Supported roles are system, developer, user, assistant and tool.";
+            out.text.clear();
+            return out;
+        }
+    }
+    out.text += "<|im_start|>assistant\n<think>";
+    if (effort == "off") out.text += "</think>";
+    return out;
+}
+
 
 struct ParsedCall { std::string name, args; };
 inline std::vector<ParsedCall> parse_tool_calls_xml(const std::string& text, size_t* first_pos = nullptr) {
@@ -611,6 +1098,7 @@ inline void send_all(SOCKET sock, const std::string& data) {
         sent += (size_t)n;
     }
 }
+#ifndef Q35_CHAT_TEMPLATE_ONLY
 struct PrefixCache {
     struct Ckpt { uint32_t pos = 0; std::vector<uint8_t> state; };
     std::vector<int32_t> cached_tokens;
@@ -766,7 +1254,8 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
             continue;
         }
         if (path == "/v1/models" || path == "/models") {
-            std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen3.5-35b-a3b\",\"object\":\"model\",\"created\":" +
+            std::string model_id = eng.cfg.is_qwen4() ? "qwen4-35b-a3b" : "qwen3.5-35b-a3b";
+            std::string j = "{\"object\":\"list\",\"data\":[{\"id\":\"" + model_id + "\",\"object\":\"model\",\"created\":" +
                             std::to_string(now_ts) + ",\"owned_by\":\"qwen35vk-rx6600\"}]}";
             send_json(200, "OK", j);
             closesocket(cli);
@@ -779,7 +1268,21 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
 
             auto t_tok0 = std::chrono::steady_clock::now();
             size_t sys_end_pos = 0;
-            auto prompt_tokens = build_qwen35_chat_tokens(eng.gguf, req.messages, req.tools_json, &sys_end_pos);
+            const bool q4 = eng.cfg.is_qwen4();
+            Q4Prompt q4p;
+            std::vector<int32_t> prompt_tokens;
+            if (q4) {
+                q4p = render_qwen4_prompt(req);
+                if (!q4p.error.empty()) {
+                    send_json(400, "Bad Request", "{\"error\":{\"message\":\"" + json_escape(q4p.error) + "\"}}");
+                    closesocket(cli);
+                    continue;
+                }
+                prompt_tokens = eng.gguf.encode(q4p.text);
+                sys_end_pos = eng.gguf.encode(q4p.text.substr(0, q4p.sys_bytes)).size();
+            } else {
+                prompt_tokens = build_qwen35_chat_tokens(eng.gguf, req.messages, req.tools_json, &sys_end_pos);
+            }
             double tok_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_tok0).count();
             if (const char* dp = getenv("QWENVK_DUMP_PROMPT")) {
                 if (FILE* f = fopen(dp, "wb")) { fwrite(prompt_tokens.data(), sizeof(int32_t), prompt_tokens.size(), f); fclose(f); }
@@ -806,16 +1309,66 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                     "Cache-Control: no-cache\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n");
+                std::string init_delta = q4 ? "\"role\":\"assistant\",\"content\":\"\"" : "\"role\":\"assistant\",\"content\":\"<think>\\n\"";
                 std::string init_chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                     std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
-                    "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<think>\\n\"},\"finish_reason\":null}]}\n\n";
+                    "\",\"choices\":[{\"index\":0,\"delta\":{" + init_delta + "},\"finish_reason\":null}]}\n\n";
                 send_all(cli, init_chunk);
             }
 
             auto td0 = std::chrono::steady_clock::now();
-            std::string full_text = "<think>\n";
+            std::string full_text = q4 ? std::string() : std::string("<think>\n");
+            std::string full_reasoning;
             const bool has_tools = !req.tools_json.empty();
             size_t flushed = req.stream ? full_text.size() : 0;
+            bool q4_in_reasoning = q4 && q4p.effort != "off";
+            std::string q4_pending;
+            auto emit_segments = [&](const std::vector<std::pair<bool, std::string>>& segments) {
+                for (const auto& seg : segments) {
+                    if (seg.first) {
+                        full_reasoning += seg.second;
+                        if (req.stream) {
+                            std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
+                                "\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + json_escape(seg.second) +
+                                "\"},\"finish_reason\":null}]}\n\n";
+                            send_all(cli, chunk);
+                        }
+                        continue;
+                    }
+                    const std::string& cpiece = seg.second;
+                    if (req.stream && !has_tools) {
+                        std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                            std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
+                            "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(cpiece) +
+                            "\"},\"finish_reason\":null}]}\n\n";
+                        send_all(cli, chunk);
+                        if (q4) full_text += cpiece;
+                    } else {
+                        full_text += cpiece;
+                        if (req.stream) {
+                            static const std::string TAG = "<tool_call>";
+                            size_t safe = full_text.size();
+                            for (size_t p = flushed; p < full_text.size(); ++p) {
+                                if (full_text[p] == '<') {
+                                    size_t len = full_text.size() - p;
+                                    size_t cmplen = len < TAG.size() ? len : TAG.size();
+                                    if (TAG.compare(0, cmplen, full_text, p, cmplen) == 0) { safe = p; break; }
+                                }
+                            }
+                            if (safe > flushed) {
+                                std::string out_piece = full_text.substr(flushed, safe - flushed);
+                                std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                    std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
+                                    "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(out_piece) +
+                                    "\"},\"finish_reason\":null}]}\n\n";
+                                send_all(cli, chunk);
+                                flushed = safe;
+                            }
+                        }
+                    }
+                }
+            };
             std::string finish_reason = "length";
             uint32_t completion_tokens = 0;
             uint32_t pos = (uint32_t)prompt_tokens.size();
@@ -835,39 +1388,39 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                 recent_toks.push_back(next_tok);
                 std::string piece = eng.gguf.decode_token(next_tok);
                 completion_tokens++;
-                if (req.stream && !has_tools) {
-                    std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                        std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
-                        "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(piece) +
-                        "\"},\"finish_reason\":null}]}\n\n";
-                    send_all(cli, chunk);
-                } else {
-                    full_text += piece;
-                    if (req.stream) {
-                        static const std::string TAG = "<tool_call>";
-                        size_t safe = full_text.size();
-                        for (size_t p = flushed; p < full_text.size(); ++p) {
-                            if (full_text[p] == '<') {
-                                size_t len = full_text.size() - p;
-                                size_t cmplen = len < TAG.size() ? len : TAG.size();
-                                if (TAG.compare(0, cmplen, full_text, p, cmplen) == 0) { safe = p; break; }
-                            }
+                std::vector<std::pair<bool, std::string>> segments;
+                if (q4) {
+                    q4_pending += piece;
+                    if (q4_in_reasoning) {
+                        size_t te = q4_pending.find("</think>");
+                        if (te != std::string::npos) {
+                            if (te > 0) segments.push_back({true, q4_pending.substr(0, te)});
+                            std::string rest = q4_pending.substr(te + 8);
+                            if (!rest.empty()) segments.push_back({false, rest});
+                            q4_pending.clear();
+                            q4_in_reasoning = false;
+                        } else if (q4_pending.size() > 7) {
+                            segments.push_back({true, q4_pending.substr(0, q4_pending.size() - 7)});
+                            q4_pending = q4_pending.substr(q4_pending.size() - 7);
                         }
-                        if (safe > flushed) {
-                            std::string out_piece = full_text.substr(flushed, safe - flushed);
-                            std::string chunk = "data: {\"id\":\"" + cid + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                                std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
-                                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(out_piece) +
-                                "\"},\"finish_reason\":null}]}\n\n";
-                            send_all(cli, chunk);
-                            flushed = safe;
-                        }
+                    } else {
+                        segments.push_back({false, q4_pending});
+                        q4_pending.clear();
                     }
+                } else {
+                    segments.push_back({false, piece});
                 }
+                emit_segments(segments);
                 if (step + 1 < max_gen) {
                     eng.forward_token(next_tok, pos++, &logits);
                     pcache.cached_tokens.push_back(next_tok);
                 }
+            }
+            if (q4 && !q4_pending.empty()) {
+                std::vector<std::pair<bool, std::string>> tail;
+                tail.push_back({q4_in_reasoning, q4_pending});
+                q4_pending.clear();
+                emit_segments(tail);
             }
             double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
             if (pcache.cached_tokens.size() > prompt_tokens.size()) {
@@ -926,9 +1479,11 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                 send_all(cli, end_chunk);
             } else {
                 std::string msg_content = full_text.substr(0, content_end);
+                std::string reasoning_field;
+                if (q4 && !full_reasoning.empty()) reasoning_field = "\"reasoning_content\":\"" + json_escape(full_reasoning) + "\",";
                 std::string resp = "{\"id\":\"" + cid + "\",\"object\":\"chat.completion\",\"created\":" +
                     std::to_string(now_ts) + ",\"model\":\"" + json_escape(req.model) +
-                    "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+                    "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\"," + reasoning_field + "\"content\":" +
                     (msg_content.empty() && !calls.empty() ? std::string("null") : "\"" + json_escape(msg_content) + "\"") +
                     (calls.empty() ? std::string() : ",\"tool_calls\":" + tool_calls_json()) +
                     "},\"finish_reason\":\"" + finish_reason +
@@ -947,5 +1502,6 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
     }
 #endif
 }
+#endif
 
 }

@@ -1,0 +1,170 @@
+#version 460
+// Batch QSA sparse attention, tiled: same partial (m, l, acc) output as qsa_sparse_attn_part, but each
+// 64-cell tile loads and dequantizes every K/V row once for all 8 heads of the kv head (one thread per
+// cell for QK, one thread per 4 dims for PV) and rescales the running softmax once per tile.
+// Reads the prepared q that qsa_q_prep wrote to the out region.
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer BufKV { uint kv_u32[]; };
+layout(std430, binding = 2) readonly buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) buffer BufIO { uint io_u[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint nb;
+    uint sel_off;
+    uint out_off;
+    uint pool_cap;
+    uint nsplit;
+    uint part_off;
+    uint had;
+} pc;
+
+shared vec4 s_q[512];
+shared vec4 s_p[128];
+shared uint s_cell[64];
+shared float s_rmax[64];
+shared float s_rsum[64];
+
+vec4 nib4(uint w) {
+    return vec4(uvec4(w, w >> 4u, w >> 8u, w >> 12u) & 0xFu) - 8.0;
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint split = gl_WorkGroupID.z;
+    uint t = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + bt;
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+
+    uint qo = pc.out_off + bt * 4096u + kvh * 2048u;
+    for (uint i = t; i < 512u; i += 64u)
+        s_q[i] = vec4(uintBitsToFloat(io_u[qo + 4u * i]), uintBitsToFloat(io_u[qo + 4u * i + 1u]),
+                      uintBitsToFloat(io_u[qo + 4u * i + 2u]), uintBitsToFloat(io_u[qo + 4u * i + 3u]));
+
+    uint nvis = min((pos + 1u) >> 2u, pc.pool_cap);
+    uint nsp = min(nvis, 512u);
+    uint ntail = (pos + 1u) & 3u;
+    uint total = nsp * 4u + ntail;
+    uint chunk = (total + pc.nsplit - 1u) / pc.nsplit;
+    uint c0 = min(split * chunk, total);
+    uint c1 = min(c0 + chunk, total);
+    uint kbase = pc.kv_off + kvh * 36u;
+    uint vbase = pc.kv_off + pc.max_ctx * 72u + kvh * 36u;
+
+    float m[8], l[8];
+    vec4 acc[8];
+    for (uint h = 0u; h < 8u; ++h) {
+        m[h] = -1e30;
+        l[h] = 0.0;
+        acc[h] = vec4(0.0);
+    }
+
+    uint dimb = 4u * t;
+    uint vblk = (dimb >> 6u) * 9u;
+    uint vword = vblk + 1u + ((dimb & 63u) >> 3u);
+    uint vshift = (dimb & 7u) * 4u;
+    bool vhi = (dimb & 63u) >= 32u;
+
+    barrier();
+    for (uint tb = c0; tb < c1; tb += 64u) {
+        uint ci = tb + t;
+        bool valid = ci < c1;
+        uint cell = 0u;
+        if (valid) {
+            if (ci < nsp * 4u) cell = io_u[pc.sel_off + bt * 512u + (ci >> 2u)] * 4u + (ci & 3u);
+            else cell = pos - (ci - nsp * 4u);
+        }
+
+        float sc[8];
+        for (uint h = 0u; h < 8u; ++h) sc[h] = 0.0;
+        if (valid) {
+            uint row = kbase + cell * 72u;
+            for (uint blk = 0u; blk < 4u; ++blk) {
+                vec2 scl = unpackHalf2x16(kv_u32[row + blk * 9u]);
+                for (uint hf = 0u; hf < 2u; ++hf) {
+                    float g[8];
+                    for (uint h = 0u; h < 8u; ++h) g[h] = 0.0;
+                    for (uint w = 0u; w < 4u; ++w) {
+                        uint word = kv_u32[row + blk * 9u + 1u + hf * 4u + w];
+                        vec4 k0 = nib4(word);
+                        vec4 k1 = nib4(word >> 16u);
+                        uint qi = blk * 16u + hf * 8u + w * 2u;
+                        for (uint h = 0u; h < 8u; ++h)
+                            g[h] += dot(s_q[h * 64u + qi], k0) + dot(s_q[h * 64u + qi + 1u], k1);
+                    }
+                    float s = hf == 0u ? scl.x : scl.y;
+                    for (uint h = 0u; h < 8u; ++h) sc[h] += g[h] * s;
+                }
+            }
+        }
+
+        for (uint h = 0u; h < 8u; ++h) {
+            sc[h] = valid ? sc[h] * 0.0625 : -1e30;
+            float r = subgroupMax(sc[h]);
+            if (subgroupElect()) s_rmax[sg * 8u + h] = r;
+        }
+        barrier();
+        float mn[8];
+        for (uint h = 0u; h < 8u; ++h) {
+            float mt = s_rmax[h];
+            for (uint s = 1u; s < nsg; ++s) mt = max(mt, s_rmax[s * 8u + h]);
+            mn[h] = max(m[h], mt);
+            sc[h] = valid ? exp(sc[h] - mn[h]) : 0.0;
+            float r = subgroupAdd(sc[h]);
+            if (subgroupElect()) s_rsum[sg * 8u + h] = r;
+        }
+        s_p[t * 2u] = vec4(sc[0], sc[1], sc[2], sc[3]);
+        s_p[t * 2u + 1u] = vec4(sc[4], sc[5], sc[6], sc[7]);
+        s_cell[t] = cell;
+        barrier();
+        for (uint h = 0u; h < 8u; ++h) {
+            float lt = s_rsum[h];
+            for (uint s = 1u; s < nsg; ++s) lt += s_rsum[s * 8u + h];
+            float resc = exp(m[h] - mn[h]);
+            l[h] = l[h] * resc + lt;
+            acc[h] *= resc;
+            m[h] = mn[h];
+        }
+
+        uint nt = min(64u, c1 - tb);
+        for (uint c = 0u; c < nt; ++c) {
+            uint row = vbase + s_cell[c] * 72u;
+            vec2 scl = unpackHalf2x16(kv_u32[row + vblk]);
+            vec4 v = nib4(kv_u32[row + vword] >> vshift) * (vhi ? scl.y : scl.x);
+            vec4 p0 = s_p[c * 2u];
+            vec4 p1 = s_p[c * 2u + 1u];
+            acc[0] += p0.x * v;
+            acc[1] += p0.y * v;
+            acc[2] += p0.z * v;
+            acc[3] += p0.w * v;
+            acc[4] += p1.x * v;
+            acc[5] += p1.y * v;
+            acc[6] += p1.z * v;
+            acc[7] += p1.w * v;
+        }
+        barrier();
+    }
+
+    uint pbase = pc.part_off + (bt * 2u + kvh) * pc.nsplit * 2064u + split * 2064u;
+    if (t == 0u) {
+        for (uint h = 0u; h < 8u; ++h) {
+            io_u[pbase + h * 2u] = floatBitsToUint(m[h]);
+            io_u[pbase + h * 2u + 1u] = floatBitsToUint(l[h]);
+        }
+    }
+    for (uint h = 0u; h < 8u; ++h)
+        for (uint k = 0u; k < 4u; ++k) io_u[pbase + 16u + h * 256u + dimb + k] = floatBitsToUint(acc[h][k]);
+}

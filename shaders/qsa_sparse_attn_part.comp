@@ -1,0 +1,188 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_rope.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer BufKV { uint kv_u32[]; };
+layout(std430, binding = 2) readonly buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) buffer BufIO { uint io_u[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint nb;
+    uint sel_off;
+    uint out_off;
+    uint pool_cap;
+    uint nsplit;
+    uint part_off;
+    uint had;
+} pc;
+
+shared float s_qn[2048];
+shared float s_qr[2048];
+shared float s_red[64];
+
+float q4_at(uint base, uint cell, uint kvh, uint d) {
+    uint row = base + cell * 72u + kvh * 36u;
+    uint blk = d >> 6u;
+    uint local = d & 63u;
+    vec2 sc = unpackHalf2x16(kv_u32[row + blk * 9u]);
+    float scale = local < 32u ? sc.x : sc.y;
+    uint word = kv_u32[row + blk * 9u + 1u + (local >> 3u)];
+    uint nib = bitfieldExtract(word, int((local & 7u) * 4u), 4);
+    return (float(nib) - 8.0) * scale;
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint split = gl_WorkGroupID.z;
+    uint d = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + bt;
+    uint qkv_base = bt * 16384u;
+
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        uint h = kvh * 8u + hh;
+        float qv = qkv[qkv_base + h * 512u + d];
+        float part = subgroupAdd(qv * qv);
+        if (subgroupElect()) s_red[sg * 8u + hh] = part;
+    }
+    barrier();
+
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        uint h = kvh * 8u + hh;
+        float qv = qkv[qkv_base + h * 512u + d];
+        float ss = 0.0;
+        for (uint s = 0u; s < nsg; ++s) ss += s_red[s * 8u + hh];
+        s_qn[hh * 256u + d] = qv * inversesqrt(ss / 256.0 + pc.rms_eps) * nw[pc.norm_off + d];
+    }
+    barrier();
+
+    if (d < 32u) {
+        float freq = qsa_rope_freq(d, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        for (uint hh = 0u; hh < 8u; ++hh) {
+            float x0 = s_qn[hh * 256u + d];
+            float x1 = s_qn[hh * 256u + d + 32u];
+            s_qr[hh * 256u + d] = x0 * c - x1 * s;
+        }
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float freq = qsa_rope_freq(p, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        for (uint hh = 0u; hh < 8u; ++hh) {
+            float x0 = s_qn[hh * 256u + p];
+            float x1 = s_qn[hh * 256u + d];
+            s_qr[hh * 256u + d] = x0 * s + x1 * c;
+        }
+    } else {
+        for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] = s_qn[hh * 256u + d];
+    }
+    barrier();
+
+    if (pc.had != 0u) {
+        for (uint st = 1u; st < 256u; st <<= 1u) {
+            float a[8], b[8];
+            for (uint hh = 0u; hh < 8u; ++hh) {
+                a[hh] = s_qr[hh * 256u + d];
+                b[hh] = s_qr[hh * 256u + (d ^ st)];
+            }
+            barrier();
+            bool sub = (d & st) != 0u;
+            for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] = sub ? (b[hh] - a[hh]) : (a[hh] + b[hh]);
+            barrier();
+        }
+        for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] *= 0.0625;
+        barrier();
+    }
+
+    uint lanes = gl_SubgroupSize;
+    uint dims_per_lane = 256u / lanes;
+    uint lane = gl_SubgroupInvocationID;
+    uint heads_per_sg = 8u / nsg;
+    float acc[2][8];
+    float mrun[2];
+    float lrun[2];
+    for (uint hi = 0u; hi < 2u; ++hi) {
+        mrun[hi] = -1e30;
+        lrun[hi] = 0.0;
+        for (uint j = 0u; j < 8u; ++j) acc[hi][j] = 0.0;
+    }
+
+    uint nvis = min((pos + 1u) >> 2u, pc.pool_cap);
+    uint nsp = min(nvis, 512u);
+    uint ntail = (pos + 1u) & 3u;
+    uint total = nsp * 4u + ntail;
+    uint chunk = (total + pc.nsplit - 1u) / pc.nsplit;
+    uint c0 = min(split * chunk, total);
+    uint c1 = min(c0 + chunk, total);
+    uint kbase = pc.kv_off;
+    uint vbase = pc.kv_off + pc.max_ctx * 72u;
+
+    for (uint ci = c0; ci < c1; ++ci) {
+        uint cell = 0u;
+        if (ci < nsp * 4u) {
+            uint si = ci >> 2u;
+            uint member = ci & 3u;
+            uint pool = io_u[pc.sel_off + bt * 512u + si];
+            cell = pool * 4u + member;
+        } else {
+            cell = pos - (ci - nsp * 4u);
+        }
+
+        float kvloc[8];
+        float vvloc[8];
+        for (uint j = 0u; j < dims_per_lane; ++j) {
+            uint dim = lane + lanes * j;
+            kvloc[j] = q4_at(kbase, cell, kvh, dim);
+            vvloc[j] = q4_at(vbase, cell, kvh, dim);
+        }
+
+        for (uint hi = 0u; hi < heads_per_sg; ++hi) {
+            uint hh = sg * heads_per_sg + hi;
+            float part = 0.0;
+            for (uint j = 0u; j < dims_per_lane; ++j) {
+                uint dim = lane + lanes * j;
+                part += s_qr[hh * 256u + dim] * kvloc[j];
+            }
+            float score = subgroupAdd(part) * 0.0625;
+            float mx = max(mrun[hi], score);
+            float rescale = exp(mrun[hi] - mx);
+            lrun[hi] *= rescale;
+            for (uint j = 0u; j < dims_per_lane; ++j) acc[hi][j] *= rescale;
+            mrun[hi] = mx;
+            float p = exp(score - mrun[hi]);
+            lrun[hi] += p;
+            for (uint j = 0u; j < dims_per_lane; ++j) acc[hi][j] += p * vvloc[j];
+        }
+    }
+
+    uint pbase = pc.part_off + (bt * 2u + kvh) * pc.nsplit * 2064u + split * 2064u;
+    for (uint hi = 0u; hi < heads_per_sg; ++hi) {
+        uint hh = sg * heads_per_sg + hi;
+        if (lane == 0u) {
+            io_u[pbase + hh * 2u] = floatBitsToUint(mrun[hi]);
+            io_u[pbase + hh * 2u + 1u] = floatBitsToUint(lrun[hi]);
+        }
+        for (uint j = 0u; j < dims_per_lane; ++j) {
+            uint dim = lane + lanes * j;
+            io_u[pbase + 16u + hh * 256u + dim] = floatBitsToUint(acc[hi][j]);
+        }
+    }
+}

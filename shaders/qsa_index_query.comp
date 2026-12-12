@@ -1,0 +1,61 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_rope.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawQ { float rawq[]; };
+layout(std430, binding = 1) readonly buffer NormW { float nw[]; };
+layout(std430, binding = 2) writeonly buffer QPrep { float qprep[]; };
+layout(std430, binding = 3) readonly buffer Dummy { uint dummy[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint nb;
+    float rms_eps;
+    float rope_theta;
+} pc;
+
+shared float s_q[128];
+shared float s_red[16];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (subgroupElect()) s_red[gl_SubgroupID] = r;
+    barrier();
+    float total = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) total += s_red[s];
+    return total;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + bt;
+    uint base = bt * 512u + h * 128u;
+
+    float x = rawq[base + d];
+    float ss = wg_sum(x * x);
+    x *= inversesqrt(ss / 128.0 + pc.rms_eps) * nw[d];
+    s_q[d] = x;
+    barrier();
+
+    float xr = s_q[d];
+    if (d < 32u) {
+        float freq = qsa_rope_freq(d, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        xr = s_q[d] * c - s_q[d + 32u] * s;
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float freq = qsa_rope_freq(p, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        xr = s_q[p] * s + s_q[d] * c;
+    }
+    qprep[base + d] = xr;
+}

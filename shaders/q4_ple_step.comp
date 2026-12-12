@@ -1,0 +1,102 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// one workgroup per hc stream; 256 threads, 2048 channels per stream.
+// key[normed] dot query[normed] -> gate; gated = value*gate; conv-norm; depthwise causal conv (k=4, dil=3);
+// R += gated + silu(conv); shift the 9-row conv history.
+// w layout: norm_key[8192] @0, norm_query[8192] @8192, norm_conv[8192] @16384, conv w[4 per channel, k fastest] @24576
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufKV { float pkv[]; };
+layout(std430, binding = 1) buffer BufR { float res[]; };
+layout(std430, binding = 2) readonly buffer BufW { float w[]; };
+layout(std430, binding = 3) buffer BufSt { float st[]; };
+
+layout(push_constant) uniform PC {
+    float eps;
+} pc;
+
+shared float sh[8];
+shared float scal[4];
+
+float reduce(float v, uint tid) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) sh[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += sh[k];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint s   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = s * 2048u;
+
+    float ss_k = 0.0, ss_q = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float kv = pkv[base + i];
+        float qv = res[base + i];
+        ss_k += kv * kv;
+        ss_q += qv * qv;
+    }
+    barrier();
+    float tk = reduce(ss_k, tid);
+    if (tid == 0u) scal[0] = inversesqrt(tk / 2048.0 + pc.eps);
+    float tq = reduce(ss_q, tid);
+    if (tid == 0u) scal[1] = inversesqrt(tq / 2048.0 + pc.eps);
+    barrier();
+    float ik = scal[0], iq = scal[1];
+
+    float dot = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float kn = pkv[base + i] * ik * w[base + i];
+        float qn = res[base + i] * iq * w[8192u + base + i];
+        dot += kn * qn;
+    }
+    float td = reduce(dot, tid);
+    if (tid == 0u) {
+        float sc = td * (1.0 / sqrt(2048.0));
+        float mag = sqrt(max(abs(sc), 1e-6));
+        float g = 1.0 / (1.0 + exp(-sign(sc) * mag));
+        scal[2] = g;
+        pkv[10240u + s] = g;
+    }
+    barrier();
+    float gate = scal[2];
+
+    float ss_g = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float gv = pkv[8192u + i] * gate;
+        ss_g += gv * gv;
+    }
+    float tg = reduce(ss_g, tid);
+    if (tid == 0u) scal[3] = inversesqrt(tg / 2048.0 + pc.eps);
+    barrier();
+    float ig = scal[3];
+
+    float xn_loc[8];
+    for (uint i = tid, j = 0u; i < 2048u; i += 256u, ++j) {
+        float gv = pkv[8192u + i] * gate;
+        float xn = gv * ig * w[16384u + base + i];
+        xn_loc[j] = xn;
+        uint ci = base + i;
+        float acc = w[24576u + ci * 4u + 0u] * st[0u * 8192u + ci]
+                  + w[24576u + ci * 4u + 1u] * st[3u * 8192u + ci]
+                  + w[24576u + ci * 4u + 2u] * st[6u * 8192u + ci]
+                  + w[24576u + ci * 4u + 3u] * xn;
+        float co = acc / (1.0 + exp(-acc));
+        res[ci] += gv + co;
+        pkv[10244u + ci] = gv;
+        pkv[18436u + ci] = co;
+    }
+    barrier();
+    for (uint i = tid, j = 0u; i < 2048u; i += 256u, ++j) {
+        uint ci = base + i;
+        float xn = xn_loc[j];
+        for (uint r = 0u; r < 8u; ++r) st[r * 8192u + ci] = st[(r + 1u) * 8192u + ci];
+        st[8u * 8192u + ci] = xn;
+    }
+}

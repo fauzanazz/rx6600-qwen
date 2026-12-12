@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufR { float res[]; };
+layout(std430, binding = 1) readonly buffer BufW { float w[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint w_off;
+    float eps;
+    uint r_stride;
+    uint pad;
+} pc;
+
+shared float sh[8];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = bt * pc.r_stride + s * 2048u;
+
+    float ss = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float v = res[base + i];
+        ss += v * v;
+    }
+    float sg = subgroupAdd(ss);
+    if (subgroupElect()) sh[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += sh[k];
+    float inv = inversesqrt(tot / 2048.0 + pc.eps);
+    for (uint i = tid; i < 2048u; i += 256u) {
+        y[base + i] = res[base + i] * inv * w[pc.w_off + s * 2048u + i];
+    }
+}

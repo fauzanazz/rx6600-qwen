@@ -1,7 +1,10 @@
 tools/
 
 backup/
+backup_src_b64/
 build/
+build_dev/
+build_b128/
 build_prev/
 baseline/
 models/
@@ -11,6 +14,9 @@ debug/*.log
 debug/pi_req.json
 debug/llama_prompt.txt
 debug/toktest/*.bin
+debug/template/out/
+debug/template/out35/
+debug/template/llama_tok
 
 *.exe
 *.dll
@@ -25,8 +31,14 @@ debug/toktest/*.bin
 *.log
 *.zip
 *.tar.xz
+*.bak
 
 __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+ref/
+debug/ppl/wikitext-2-raw/
+debug/ppl/*.zip
+debug/ppl/wiki*.txt
+debug/ppl/code_corpus.txt

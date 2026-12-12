@@ -1,0 +1,70 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufKV { float pkv[]; };
+layout(std430, binding = 1) buffer BufR { float res[]; };
+layout(std430, binding = 2) readonly buffer BufW { float w[]; };
+layout(std430, binding = 3) buffer BufSt { float st[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint kv_stride;
+    uint r_stride;
+    uint gate_off;
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= 8192u) return;
+    uint s = c >> 11u;
+    uint vi = c & 2047u;
+    uint wb = 24576u + c * 4u;
+    float w0 = w[wb];
+    float w1 = w[wb + 1u];
+    float w2 = w[wb + 2u];
+    float w3 = w[wb + 3u];
+    float conv_norm = w[16384u + c];
+
+    float v0 = st[c];
+    float v1 = st[8192u + c];
+    float v2 = st[2u * 8192u + c];
+    float v3 = st[3u * 8192u + c];
+    float v4 = st[4u * 8192u + c];
+    float v5 = st[5u * 8192u + c];
+    float v6 = st[6u * 8192u + c];
+    float v7 = st[7u * 8192u + c];
+    float v8 = st[8u * 8192u + c];
+
+    for (uint b = 0u; b < pc.B; ++b) {
+        uint kb = b * pc.kv_stride;
+        float gate = pkv[kb + 10240u + s];
+        float invg = pkv[kb + 26628u + s];
+        float gv = pkv[kb + 8192u + vi] * gate;
+        float xn = gv * invg * conv_norm;
+        float acc = w0 * v0 + w1 * v3 + w2 * v6 + w3 * xn;
+        float co = acc / (1.0 + exp(-acc));
+        res[b * pc.r_stride + c] += gv + co;
+        pkv[kb + 10244u + c] = gv;
+        pkv[kb + 18436u + c] = co;
+        v0 = v1;
+        v1 = v2;
+        v2 = v3;
+        v3 = v4;
+        v4 = v5;
+        v5 = v6;
+        v6 = v7;
+        v7 = v8;
+        v8 = xn;
+    }
+
+    st[c] = v0;
+    st[8192u + c] = v1;
+    st[2u * 8192u + c] = v2;
+    st[3u * 8192u + c] = v3;
+    st[4u * 8192u + c] = v4;
+    st[5u * 8192u + c] = v5;
+    st[6u * 8192u + c] = v6;
+    st[7u * 8192u + c] = v7;
+    st[8u * 8192u + c] = v8;
+}

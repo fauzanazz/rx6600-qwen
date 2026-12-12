@@ -1,0 +1,108 @@
+#version 460
+// Batch QSA query prep: q RMS-norm, RoPE and Hadamard once per (token, kv head), written to the
+// out region of io_u, which qsa_attn_tile reads and qsa_sparse_attn_merge later overwrites.
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_rope.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer BufKV { uint kv_u32[]; };
+layout(std430, binding = 2) readonly buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) buffer BufIO { uint io_u[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint nb;
+    uint sel_off;
+    uint out_off;
+    uint pool_cap;
+    uint nsplit;
+    uint part_off;
+    uint had;
+} pc;
+
+shared float s_qn[2048];
+shared float s_qr[2048];
+shared float s_red[64];
+
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    uint pos = pc.pos0 + bt;
+    uint qkv_base = bt * 16384u;
+
+    uint sg = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        uint h = kvh * 8u + hh;
+        float qv = qkv[qkv_base + h * 512u + d];
+        float part = subgroupAdd(qv * qv);
+        if (subgroupElect()) s_red[sg * 8u + hh] = part;
+    }
+    barrier();
+
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        uint h = kvh * 8u + hh;
+        float qv = qkv[qkv_base + h * 512u + d];
+        float ss = 0.0;
+        for (uint s = 0u; s < nsg; ++s) ss += s_red[s * 8u + hh];
+        s_qn[hh * 256u + d] = qv * inversesqrt(ss / 256.0 + pc.rms_eps) * nw[pc.norm_off + d];
+    }
+    barrier();
+
+    if (d < 32u) {
+        float freq = qsa_rope_freq(d, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        for (uint hh = 0u; hh < 8u; ++hh) {
+            float x0 = s_qn[hh * 256u + d];
+            float x1 = s_qn[hh * 256u + d + 32u];
+            s_qr[hh * 256u + d] = x0 * c - x1 * s;
+        }
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float freq = qsa_rope_freq(p, pc.rope_theta);
+        float ang = float(pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        for (uint hh = 0u; hh < 8u; ++hh) {
+            float x0 = s_qn[hh * 256u + p];
+            float x1 = s_qn[hh * 256u + d];
+            s_qr[hh * 256u + d] = x0 * s + x1 * c;
+        }
+    } else {
+        for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] = s_qn[hh * 256u + d];
+    }
+    barrier();
+
+    if (pc.had != 0u) {
+        for (uint st = 1u; st < 256u; st <<= 1u) {
+            float a[8], b[8];
+            for (uint hh = 0u; hh < 8u; ++hh) {
+                a[hh] = s_qr[hh * 256u + d];
+                b[hh] = s_qr[hh * 256u + (d ^ st)];
+            }
+            barrier();
+            bool sub = (d & st) != 0u;
+            for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] = sub ? (b[hh] - a[hh]) : (a[hh] + b[hh]);
+            barrier();
+        }
+        for (uint hh = 0u; hh < 8u; ++hh) s_qr[hh * 256u + d] *= 0.0625;
+        barrier();
+    }
+
+    uint qo = pc.out_off + bt * 4096u + kvh * 2048u;
+    for (uint hh = 0u; hh < 8u; ++hh) io_u[qo + hh * 256u + d] = floatBitsToUint(s_qr[hh * 256u + d]);
+}

@@ -1,0 +1,29 @@
+#version 460
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawKeys { float rawk[]; };
+layout(std430, binding = 1) readonly buffer PooledKeys { uint pooled[]; };
+layout(std430, binding = 2) readonly buffer NormW { float nw[]; };
+layout(std430, binding = 3) buffer TailState { float acc[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint nb;
+} pc;
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint end_pos = pc.pos0 + pc.nb - 1u;
+    uint tail = (end_pos + 1u) & 3u;
+    if (tail == 0u) {
+        acc[d] = 0.0;
+        return;
+    }
+    uint block_start = end_pos - tail + 1u;
+    float sum = block_start < pc.pos0 ? acc[d] : 0.0;
+    for (uint pos = max(block_start, pc.pos0); pos <= end_pos; ++pos) {
+        sum += rawk[(pos - pc.pos0) * 128u + d];
+    }
+    acc[d] = sum;
+}

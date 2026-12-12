@@ -1,5 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
@@ -15,8 +16,13 @@ layout(push_constant) uniform PC {
     uint add_mode;
 } pc;
 
-uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
-uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+// One block per step leaves too few loads in flight (60-85 GB/s); 8 independent blocks per step keep the
+// memory pipe busy. The fp16 scale is one word load (blocks are 2-byte aligned).
+float blk(uint bo, uint tid, uint xo) {
+    float d = unpackHalf2x16(w[bo >> 2u] >> ((bo & 2u) * 8u)).x;
+    uint qo = bo + 2u + tid;
+    return d * float(bitfieldExtract(int(w[qo >> 2u]), int((qo & 3u) * 8u), 8)) * x[xo + tid];
+}
 
 void main() {
     uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
@@ -26,13 +32,11 @@ void main() {
     uint row_base = pc.w_off_bytes + row * nb * 34u;
 
     float sum = 0.0;
-    for (uint ib = 0u; ib < nb; ++ib) {
-        uint bo = row_base + ib * 34u;
-        float d = unpackHalf2x16(read_u16(bo)).x;
-        int q = int(read_u8(bo + 2u + tid));
-        if (q >= 128) q -= 256;
-        sum += d * float(q) * x[ib * 32u + tid];
+    uint ib = 0u;
+    for (; ib + 8u <= nb; ib += 8u) {
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) sum += blk(row_base + (ib + u) * 34u, tid, (ib + u) * 32u);
     }
+    for (; ib < nb; ++ib) sum += blk(row_base + ib * 34u, tid, ib * 32u);
 
     float tot = subgroupClusteredAdd(sum, 32u) * pc.scale;
     if (tid == 0u) {

@@ -1,5 +1,6 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -21,6 +22,19 @@ uint ru_u8(uint bo) { return (wu[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
 uint rg_u16(uint bo) { return rg_u8(bo) | (rg_u8(bo + 1u) << 8u); }
 uint ru_u16(uint bo) { return ru_u8(bo) | (ru_u8(bo + 1u) << 8u); }
 
+void step(uint g_row, uint u_row, uint ib, uint tid, inout float sum_g, inout float sum_u) {
+    uint bog = g_row + ib * 34u;
+    uint bou = u_row + ib * 34u;
+    float dg = unpackHalf2x16(wg[bog >> 2u] >> ((bog & 2u) * 8u)).x;
+    float du = unpackHalf2x16(wu[bou >> 2u] >> ((bou & 2u) * 8u)).x;
+    uint og = bog + 2u + tid, ou = bou + 2u + tid;
+    int qg = bitfieldExtract(int(wg[og >> 2u]), int((og & 3u) * 8u), 8);
+    int qu = bitfieldExtract(int(wu[ou >> 2u]), int((ou & 3u) * 8u), 8);
+    float xv = x[ib * 32u + tid];
+    sum_g += dg * float(qg) * xv;
+    sum_u += du * float(qu) * xv;
+}
+
 void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= pc.M) return;
@@ -30,17 +44,12 @@ void main() {
     uint u_row = pc.wu_off + row * nb * 34u;
 
     float sum_g = 0.0, sum_u = 0.0;
-    for (uint ib = 0u; ib < nb; ++ib) {
-        uint bog = g_row + ib * 34u;
-        uint bou = u_row + ib * 34u;
-        float dg = unpackHalf2x16(rg_u16(bog)).x;
-        float du = unpackHalf2x16(ru_u16(bou)).x;
-        int qg = int(rg_u8(bog + 2u + tid)); if (qg >= 128) qg -= 256;
-        int qu = int(ru_u8(bou + 2u + tid)); if (qu >= 128) qu -= 256;
-        float xv = x[ib * 32u + tid];
-        sum_g += dg * float(qg) * xv;
-        sum_u += du * float(qu) * xv;
+    uint ib = 0u;
+    // 8 independent blocks per step keep enough loads in flight (same summation order as one block per step)
+    for (; ib + 8u <= nb; ib += 8u) {
+        [[unroll]] for (uint u = 0u; u < 8u; ++u) step(g_row, u_row, ib + u, tid, sum_g, sum_u);
     }
+    for (; ib < nb; ++ib) step(g_row, u_row, ib, tid, sum_g, sum_u);
 
     float tg = subgroupAdd(sum_g);
     float tu = subgroupAdd(sum_u);

@@ -1,0 +1,80 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufKV { float pkv[]; };
+layout(std430, binding = 1) readonly buffer BufR { float res[]; };
+layout(std430, binding = 2) readonly buffer BufW { float w[]; };
+
+layout(push_constant) uniform PC {
+    float eps;
+    uint B;
+    uint kv_stride;
+    uint r_stride;
+    uint gate_off;
+} pc;
+
+shared float sh[8];
+shared float scal[4];
+
+float reduce(float v) {
+    float sg = subgroupAdd(v);
+    if (subgroupElect()) sh[gl_SubgroupID] = sg;
+    barrier();
+    float tot = 0.0;
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) tot += sh[k];
+    barrier();
+    return tot;
+}
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint cbase = s * 2048u;
+    uint kbase = b * pc.kv_stride;
+    uint rbase = b * pc.r_stride;
+
+    float ss_k = 0.0;
+    float ss_q = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float kv = pkv[kbase + cbase + i];
+        float qv = res[rbase + cbase + i];
+        ss_k += kv * kv;
+        ss_q += qv * qv;
+    }
+    float tk = reduce(ss_k);
+    if (tid == 0u) scal[0] = inversesqrt(tk / 2048.0 + pc.eps);
+    float tq = reduce(ss_q);
+    if (tid == 0u) scal[1] = inversesqrt(tq / 2048.0 + pc.eps);
+    barrier();
+    float ik = scal[0];
+    float iq = scal[1];
+
+    float dot = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float kn = pkv[kbase + cbase + i] * ik * w[cbase + i];
+        float qn = res[rbase + cbase + i] * iq * w[8192u + cbase + i];
+        dot += kn * qn;
+    }
+    float td = reduce(dot);
+    if (tid == 0u) {
+        float sc = td * (1.0 / sqrt(2048.0));
+        float mag = sqrt(max(abs(sc), 1e-6));
+        scal[2] = 1.0 / (1.0 + exp(-sign(sc) * mag));
+    }
+    barrier();
+    float gate = scal[2];
+
+    float ss_g = 0.0;
+    for (uint i = tid; i < 2048u; i += 256u) {
+        float gv = pkv[kbase + 8192u + i] * gate;
+        ss_g += gv * gv;
+    }
+    float tg = reduce(ss_g);
+    if (tid == 0u) {
+        pkv[kbase + 10240u + s] = gate;
+        pkv[kbase + 26628u + s] = inversesqrt(tg / 2048.0 + pc.eps);
+    }
+}

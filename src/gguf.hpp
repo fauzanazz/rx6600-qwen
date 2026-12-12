@@ -32,7 +32,10 @@ enum class GgmlType : uint32_t {
     Q4_K  = 12,
     Q5_K  = 13,
     Q6_K  = 14,
+    IQ3_XXS = 18,
+    IQ4_NL  = 20,
     IQ3_S = 21,
+    IQ4_XS  = 23,
     BF16  = 30,
 };
 
@@ -45,6 +48,9 @@ inline size_t ggml_type_block_size(GgmlType t) {
         case GgmlType::Q4_K:  return 256;
         case GgmlType::Q5_K:  return 256;
         case GgmlType::Q6_K:  return 256;
+        case GgmlType::IQ3_XXS: return 256;
+        case GgmlType::IQ4_NL: return 32;
+        case GgmlType::IQ4_XS: return 256;
         case GgmlType::IQ3_S: return 256;
         default: return 1;
     }
@@ -59,6 +65,9 @@ inline size_t ggml_type_byte_size(GgmlType t) {
         case GgmlType::Q4_K:  return 144;
         case GgmlType::Q5_K:  return 176;
         case GgmlType::Q6_K:  return 210;
+        case GgmlType::IQ3_XXS: return 98;
+        case GgmlType::IQ4_NL: return 18;
+        case GgmlType::IQ4_XS: return 136;
         case GgmlType::IQ3_S: return 110;
         default: throw std::runtime_error("Unsupported GGML type: " + std::to_string((uint32_t)t));
     }
@@ -73,6 +82,9 @@ inline const char* ggml_type_name(GgmlType t) {
         case GgmlType::Q4_K:  return "Q4_K";
         case GgmlType::Q5_K:  return "Q5_K";
         case GgmlType::Q6_K:  return "Q6_K";
+        case GgmlType::IQ3_XXS: return "IQ3_XXS";
+        case GgmlType::IQ4_NL: return "IQ4_NL";
+        case GgmlType::IQ4_XS: return "IQ4_XS";
         case GgmlType::IQ3_S: return "IQ3_S";
         default: return "UNKNOWN";
     }
@@ -118,29 +130,38 @@ struct ModelConfig {
     uint32_t vocab_size = 248320;
     int32_t eos_token_id = 248046;
     int32_t bos_token_id = -1;
+
+    std::string arch = "qwen35moe";
+    bool is_qwen4() const { return arch == "qwen4exp"; }
+    uint32_t hc_count = 4;
+    uint32_t hc_low_rank = 256;
+    uint32_t indexer_n_head = 4;
+    uint32_t indexer_head_dim = 128;
+    uint32_t indexer_top_k = 2048;
+    std::vector<uint32_t> compress_ratios;
+    std::vector<uint8_t> recurrent_layers;
+    int32_t ple_layer = -1;
+    uint32_t ple_ngram_size = 3;
+    uint32_t ple_heads_per_ngram = 8;
+    uint32_t ple_conv_kernel = 4;
+    int32_t ple_eos_token_id = 248044;
+    int32_t ple_image_token_id = 0;
+    uint32_t embd_per_layer = 128;
+    uint64_t ple_multipliers[8] = {};
+    std::vector<uint32_t> ple_head_offsets;
+    std::vector<uint32_t> ple_head_vocab_sizes;
+    uint32_t ple_n_heads() const { return (ple_ngram_size - 1u) * ple_heads_per_ngram; }
 };
 
-struct GgufFile {
+struct GgufShard {
     const uint8_t* base = nullptr;
     size_t file_size = 0;
-    uint64_t data_offset = 0;
-    ModelConfig cfg;
-    std::unordered_map<std::string, TensorInfo> tensors;
-    std::vector<std::string> vocab;
-    std::unordered_map<std::string, int32_t> token_to_id;
-    std::unordered_map<std::string, uint32_t> bpe_ranks;
-    std::vector<int32_t> token_types;
-    std::vector<std::pair<std::string, int32_t>> special_tokens;
-
 #ifdef _WIN32
     HANDLE hFile = INVALID_HANDLE_VALUE;
     HANDLE hMap  = nullptr;
 #else
     int fd = -1;
 #endif
-
-    ~GgufFile() { close(); }
-
     void close() {
 #ifdef _WIN32
         if (base) { UnmapViewOfFile(base); base = nullptr; }
@@ -151,8 +172,7 @@ struct GgufFile {
         if (fd >= 0) { ::close(fd); fd = -1; }
 #endif
     }
-
-    void open(const std::string& path) {
+    void mmap_file(const std::string& path) {
 #ifdef _WIN32
         hFile = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (hFile == INVALID_HANDLE_VALUE) throw std::runtime_error("Failed to open GGUF: " + path);
@@ -172,7 +192,55 @@ struct GgufFile {
         base = (const uint8_t*)mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
         if (base == MAP_FAILED) { base = nullptr; throw std::runtime_error("mmap failed"); }
 #endif
+    }
+    ~GgufShard() { close(); }
+};
+
+struct GgufFile {
+    GgufShard shard0;
+    std::vector<std::unique_ptr<GgufShard>> shards;
+    const uint8_t* base = nullptr;
+    size_t file_size = 0;
+    uint64_t data_offset = 0;
+    uint32_t split_count = 1;
+    ModelConfig cfg;
+    std::unordered_map<std::string, TensorInfo> tensors;
+    std::vector<std::string> vocab;
+    std::unordered_map<std::string, int32_t> token_to_id;
+    std::unordered_map<std::string, uint32_t> bpe_ranks;
+    std::vector<int32_t> token_types;
+    std::vector<std::pair<std::string, int32_t>> special_tokens;
+
+    void open(const std::string& path) {
+        shard0.mmap_file(path);
+        base = shard0.base;
+        file_size = shard0.file_size;
         parse();
+        if (split_count > 1) {
+            for (uint32_t n = 2; n <= split_count; ++n) {
+                std::string sp = shard_path(path, n, split_count);
+                auto sh = std::make_unique<GgufShard>();
+                sh->mmap_file(sp);
+                base = sh->base;
+                file_size = sh->file_size;
+                parse_tensors_only();
+                shards.push_back(std::move(sh));
+            }
+            base = shard0.base;
+            file_size = shard0.file_size;
+            printf("[GGUF] split GGUF: %u shards merged, %zu tensors total\n", split_count, tensors.size());
+        }
+    }
+
+    static std::string shard_path(const std::string& path, uint32_t no, uint32_t count) {
+        (void)count;
+        size_t pos = path.rfind("-of-");
+        if (pos == std::string::npos || pos < 6) throw std::runtime_error("cannot derive shard name from " + path);
+        std::string out = path;
+        char digits[8];
+        snprintf(digits, sizeof(digits), "%05u", no);
+        out.replace(pos - 5, 5, digits);
+        return out;
     }
 
     const TensorInfo& req(const std::string& name) const {
@@ -390,7 +458,39 @@ private:
         }
     }
 
-    void parse() {
+    static std::string strip_arch(const std::string& k) {
+        for (const char* pfx : {"qwen35moe.", "qwen4exp."}) {
+            size_t n = strlen(pfx);
+            if (k.compare(0, n, pfx) == 0) return k.substr(n);
+        }
+        return k;
+    }
+
+    std::vector<uint64_t> rd_arr_u64() {
+        uint32_t et = rd<uint32_t>();
+        uint64_t cnt = rd<uint64_t>();
+        std::vector<uint64_t> out((size_t)cnt);
+        for (uint64_t j = 0; j < cnt; ++j) {
+            switch (et) {
+                case 0: out[(size_t)j] = rd<uint8_t>(); break;
+                case 1: out[(size_t)j] = (uint64_t)(int64_t)rd<int8_t>(); break;
+                case 2: out[(size_t)j] = rd<uint16_t>(); break;
+                case 3: out[(size_t)j] = (uint64_t)(int64_t)rd<int16_t>(); break;
+                case 4: out[(size_t)j] = rd<uint32_t>(); break;
+                case 5: out[(size_t)j] = (uint64_t)(int64_t)rd<int32_t>(); break;
+                case 7: out[(size_t)j] = rd<uint8_t>(); break;
+                case 10: out[(size_t)j] = rd<uint64_t>(); break;
+                case 11: out[(size_t)j] = (uint64_t)rd<int64_t>(); break;
+                default: throw std::runtime_error("unsupported GGUF array element type " + std::to_string(et));
+            }
+        }
+        return out;
+    }
+
+    void parse() { parse_impl(true); }
+    void parse_tensors_only() { parse_impl(false); }
+
+    void parse_impl(bool primary) {
         pos = 0;
         if (std::memcmp(base, "GGUF", 4) != 0) throw std::runtime_error("Not a GGUF file");
         pos = 4;
@@ -405,26 +505,66 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string k = rd_str();
             uint32_t vt = rd<uint32_t>();
+            if (!primary) { skip_val(vt); continue; }
+            std::string ak = strip_arch(k);
             if (k == "general.alignment" && vt == 4) alignment = rd<uint32_t>();
-            else if (k == "qwen35moe.block_count" && vt == 4) block_count = rd<uint32_t>();
-            else if (k == "qwen35moe.nextn_predict_layers" && vt == 4) nextn_layers = rd<uint32_t>();
-            else if (k == "qwen35moe.embedding_length" && vt == 4) cfg.hidden_size = rd<uint32_t>();
-            else if (k == "qwen35moe.attention.head_count" && vt == 4) cfg.n_heads = rd<uint32_t>();
-            else if (k == "qwen35moe.attention.head_count_kv" && vt == 4) cfg.n_kv_heads = rd<uint32_t>();
-            else if (k == "qwen35moe.attention.key_length" && vt == 4) cfg.head_dim = rd<uint32_t>();
-            else if (k == "qwen35moe.rope.dimension_count" && vt == 4) cfg.rope_dim = rd<uint32_t>();
-            else if (k == "qwen35moe.rope.freq_base" && vt == 6) cfg.rope_theta = rd<float>();
-            else if (k == "qwen35moe.attention.layer_norm_rms_epsilon" && vt == 6) cfg.rms_eps = rd<float>();
-            else if (k == "qwen35moe.expert_count" && vt == 4) cfg.n_experts = rd<uint32_t>();
-            else if (k == "qwen35moe.expert_used_count" && vt == 4) cfg.n_experts_used = rd<uint32_t>();
-            else if (k == "qwen35moe.expert_feed_forward_length" && vt == 4) cfg.moe_inter = rd<uint32_t>();
-            else if (k == "qwen35moe.expert_shared_feed_forward_length" && vt == 4) cfg.shared_inter = rd<uint32_t>();
-            else if (k == "qwen35moe.full_attention_interval" && vt == 4) cfg.full_attn_interval = rd<uint32_t>();
-            else if (k == "qwen35moe.ssm.conv_kernel" && vt == 4) cfg.ssm_conv_kernel = rd<uint32_t>();
-            else if (k == "qwen35moe.ssm.state_size" && vt == 4) cfg.ssm_state_size = rd<uint32_t>();
-            else if (k == "qwen35moe.ssm.group_count" && vt == 4) cfg.ssm_group_count = rd<uint32_t>();
-            else if (k == "qwen35moe.ssm.time_step_rank" && vt == 4) cfg.ssm_time_step_rank = rd<uint32_t>();
-            else if (k == "qwen35moe.ssm.inner_size" && vt == 4) cfg.ssm_inner_size = rd<uint32_t>();
+            else if (k == "general.architecture" && vt == 8) cfg.arch = rd_str();
+            else if (k == "split.count" && vt == 4) split_count = rd<uint32_t>();
+            else if (k == "split.count" && vt == 2) split_count = rd<uint16_t>();
+            else if (ak == "block_count" && vt == 4) block_count = rd<uint32_t>();
+            else if (ak == "nextn_predict_layers" && vt == 4) nextn_layers = rd<uint32_t>();
+            else if (ak == "embedding_length" && vt == 4) cfg.hidden_size = rd<uint32_t>();
+            else if (ak == "attention.head_count" && vt == 4) cfg.n_heads = rd<uint32_t>();
+            else if (ak == "attention.head_count_kv" && vt == 4) cfg.n_kv_heads = rd<uint32_t>();
+            else if (ak == "attention.key_length" && vt == 4) cfg.head_dim = rd<uint32_t>();
+            else if (ak == "rope.dimension_count" && vt == 4) cfg.rope_dim = rd<uint32_t>();
+            else if (ak == "rope.freq_base" && vt == 6) cfg.rope_theta = rd<float>();
+            else if (ak == "attention.layer_norm_rms_epsilon" && vt == 6) cfg.rms_eps = rd<float>();
+            else if (ak == "expert_count" && vt == 4) cfg.n_experts = rd<uint32_t>();
+            else if (ak == "expert_used_count" && vt == 4) cfg.n_experts_used = rd<uint32_t>();
+            else if (ak == "expert_feed_forward_length" && vt == 4) cfg.moe_inter = rd<uint32_t>();
+            else if (ak == "expert_shared_feed_forward_length" && vt == 4) cfg.shared_inter = rd<uint32_t>();
+            else if (ak == "full_attention_interval" && vt == 4) cfg.full_attn_interval = rd<uint32_t>();
+            else if (ak == "ssm.conv_kernel" && vt == 4) cfg.ssm_conv_kernel = rd<uint32_t>();
+            else if (ak == "ssm.state_size" && vt == 4) cfg.ssm_state_size = rd<uint32_t>();
+            else if (ak == "ssm.group_count" && vt == 4) cfg.ssm_group_count = rd<uint32_t>();
+            else if (ak == "ssm.time_step_rank" && vt == 4) cfg.ssm_time_step_rank = rd<uint32_t>();
+            else if (ak == "ssm.inner_size" && vt == 4) cfg.ssm_inner_size = rd<uint32_t>();
+            else if (ak == "hyper_connection.count" && vt == 4) cfg.hc_count = rd<uint32_t>();
+            else if (ak == "hyper_connection.low_rank" && vt == 4) cfg.hc_low_rank = rd<uint32_t>();
+            else if (ak == "attention.indexer.head_count" && vt == 4) cfg.indexer_n_head = rd<uint32_t>();
+            else if (ak == "attention.indexer.key_length" && vt == 4) cfg.indexer_head_dim = rd<uint32_t>();
+            else if (ak == "attention.indexer.top_k" && vt == 4) cfg.indexer_top_k = rd<uint32_t>();
+            else if (ak == "embedding_length_per_layer_input" && vt == 4) cfg.embd_per_layer = rd<uint32_t>();
+            else if (ak == "ple.ngram_size" && vt == 4) cfg.ple_ngram_size = rd<uint32_t>();
+            else if (ak == "ple.heads_per_ngram" && vt == 4) cfg.ple_heads_per_ngram = rd<uint32_t>();
+            else if (ak == "ple.conv_kernel" && vt == 4) cfg.ple_conv_kernel = rd<uint32_t>();
+            else if (ak == "ple.eos_token_id" && vt == 4) cfg.ple_eos_token_id = (int32_t)rd<uint32_t>();
+            else if (ak == "ple.image_token_id" && vt == 4) cfg.ple_image_token_id = (int32_t)rd<uint32_t>();
+            else if (ak == "attention.compress_ratios" && vt == 9) {
+                auto arr = rd_arr_u64();
+                cfg.compress_ratios.assign(arr.begin(), arr.end());
+            }
+            else if (ak == "attention.recurrent_layers" && vt == 9) {
+                auto arr = rd_arr_u64();
+                cfg.recurrent_layers.assign(arr.begin(), arr.end());
+            }
+            else if (ak == "ple.layers" && vt == 9) {
+                auto arr = rd_arr_u64();
+                if (!arr.empty()) cfg.ple_layer = (int32_t)arr[0];
+            }
+            else if (ak == "ple.layer_multipliers" && vt == 9) {
+                auto arr = rd_arr_u64();
+                for (size_t j = 0; j < arr.size() && j < 8; ++j) cfg.ple_multipliers[j] = arr[j];
+            }
+            else if (ak == "ple.head_offsets" && vt == 9) {
+                auto arr = rd_arr_u64();
+                cfg.ple_head_offsets.assign(arr.begin(), arr.end());
+            }
+            else if (ak == "ple.head_vocab_sizes" && vt == 9) {
+                auto arr = rd_arr_u64();
+                cfg.ple_head_vocab_sizes.assign(arr.begin(), arr.end());
+            }
             else if (k == "tokenizer.ggml.eos_token_id" && vt == 4) cfg.eos_token_id = (int32_t)rd<uint32_t>();
             else if (k == "tokenizer.ggml.bos_token_id" && vt == 4) cfg.bos_token_id = (int32_t)rd<uint32_t>();
             else if (k == "tokenizer.ggml.tokens" && vt == 9) {
@@ -456,11 +596,13 @@ private:
                 skip_val(vt);
             }
         }
-        for (size_t t = 0; t < token_types.size() && t < vocab.size(); ++t)
-            if ((token_types[t] == 3 || token_types[t] == 4) && !vocab[t].empty()) special_tokens.emplace_back(vocab[t], (int32_t)t);
-        std::sort(special_tokens.begin(), special_tokens.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
-        cfg.n_layers = block_count - nextn_layers;
+        if (primary) {
+            for (size_t t = 0; t < token_types.size() && t < vocab.size(); ++t)
+                if ((token_types[t] == 3 || token_types[t] == 4) && !vocab[t].empty()) special_tokens.emplace_back(vocab[t], (int32_t)t);
+            std::sort(special_tokens.begin(), special_tokens.end(),
+                      [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+            cfg.n_layers = block_count - nextn_layers;
+        }
 
         std::vector<TensorInfo> list;
         list.reserve((size_t)n_tensors);

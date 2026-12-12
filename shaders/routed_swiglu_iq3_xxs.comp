@@ -1,0 +1,76 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly  buffer BufRoute { float rout[]; };
+layout(std430, binding = 2) readonly  buffer BufX     { float x[]; };
+layout(std430, binding = 3) writeonly buffer BufY     { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint slot_stride;
+    uint up_rel_off;
+    uint K_use;
+} pc;
+
+#include "iq3xxs_tables.glsl"
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+uint ld32(uint bo) {
+    uint i = bo >> 2u, s = (bo & 3u) * 8u;
+    uint lo = w[i] >> s;
+    return (s == 0u) ? lo : (lo | (w[i + 1u] << (32u - s)));
+}
+
+float dot8(uint bo, uint sub, uint l, uint x0) {
+    float d = unpackHalf2x16(read_u16(bo)).x;
+    uint aux = ld32(bo + 66u + sub * 4u);
+    float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+    uint signs = ksigns_iq2xs((aux >> (7u * l)) & 127u);
+    uint g1 = iq3xxs_grid[read_u8(bo + 2u + sub * 8u + 2u * l + 0u)];
+    uint g2 = iq3xxs_grid[read_u8(bo + 2u + sub * 8u + 2u * l + 1u)];
+    float s = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        float v1 = float((g1 >> (j * 8u)) & 0xFFu);
+        float v2 = float((g2 >> (j * 8u)) & 0xFFu);
+        float sgn1 = ((signs & (1u << j)) != 0u) ? -1.0 : 1.0;
+        float sgn2 = ((signs & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0;
+        s += v1 * sgn1 * x[x0 + j] + v2 * sgn2 * x[x0 + 4u + j];
+    }
+    return db * s;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint k   = gl_WorkGroupID.y;
+    uint bt  = gl_WorkGroupID.z;
+    if (row >= pc.M || k >= pc.K_use) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = tid >> 2u;
+    uint l   = tid & 3u;
+    uint nb  = pc.K >> 8u;
+
+    uint slot  = floatBitsToUint(rout[bt * 32u + k]);
+    uint sbase = slot * pc.slot_stride;
+    uint g_row = sbase + row * nb * 98u;
+    uint u_row = sbase + pc.up_rel_off + row * nb * 98u;
+    uint xbase = bt * pc.K;
+
+    float sum_g = 0.0, sum_u = 0.0;
+    for (uint ib = 0u; ib < nb; ++ib) {
+        uint x0 = xbase + ib * 256u + tid * 8u;
+        sum_g += dot8(g_row + ib * 98u, sub, l, x0);
+        sum_u += dot8(u_row + ib * 98u, sub, l, x0);
+    }
+
+    float tg = subgroupClusteredAdd(sum_g, 32u);
+    float tu = subgroupClusteredAdd(sum_u, 32u);
+    if (tid == 0u) {
+        y[(bt * 8u + k) * pc.M + row] = (tg / (1.0 + exp(-tg))) * tu;
+    }
+}

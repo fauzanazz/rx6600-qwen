@@ -84,6 +84,18 @@ struct LayerWeights {
     uint32_t cache_slots = 0;
     std::vector<ExpertCacheSlot> slots;
     std::unordered_map<int32_t, uint32_t> exp_to_slot;
+    GpuTensor ssm_beta_alpha;
+    GpuTensor hc_attn_down_inject, hc_attn_up, hc_ffn_down_inject, hc_ffn_up;
+    const float* hc_attn_norm = nullptr;
+    const float* hc_ffn_norm = nullptr;
+    GpuTensor index_q_proj, index_k_proj;
+    const float* index_q_norm = nullptr;
+    const float* index_k_norm = nullptr;
+    GpuTensor ple_key, ple_value;
+    const float* ple_norm_key = nullptr;
+    const float* ple_norm_query = nullptr;
+    const float* ple_norm_conv = nullptr;
+    std::vector<float> ple_conv1d_f32;
 };
 
 struct LayerState {
@@ -165,6 +177,9 @@ struct Qwen35Engine {
     bool norm_zero_centered = false;
     bool ssm_a_is_neg_exp = true;
 
+    const float* output_hc_norm = nullptr;
+    GpuTensor output_hc_down, output_hc_up;
+    TensorInfo per_layer_embd_cpu;
     TensorInfo token_embd_cpu;
     const float* output_norm = nullptr;
     GpuTensor output_weight;
@@ -204,13 +219,21 @@ struct Qwen35Engine {
         vk.init(shader_dir, vram_limit_mb);
 
         token_embd_cpu = gguf.req("token_embd.weight");
-        output_norm = (const float*)gguf.req("output_norm.weight").data;
-        double norm_mean = 0.0;
-        for (uint32_t i = 0; i < cfg.hidden_size; ++i) norm_mean += output_norm[i];
-        norm_mean /= cfg.hidden_size;
-        norm_zero_centered = (std::abs(norm_mean) < 0.35);
-        printf("[ENGINE] output_norm mean=%.4f -> zero_centered=%s\n",
-               norm_mean, norm_zero_centered ? "true (1+w)" : "false (w)");
+        if (!cfg.is_qwen4()) {
+            output_norm = (const float*)gguf.req("output_norm.weight").data;
+            double norm_mean = 0.0;
+            for (uint32_t i = 0; i < cfg.hidden_size; ++i) norm_mean += output_norm[i];
+            norm_mean /= cfg.hidden_size;
+            norm_zero_centered = (std::abs(norm_mean) < 0.35);
+            printf("[ENGINE] output_norm mean=%.4f -> zero_centered=%s\n",
+                   norm_mean, norm_zero_centered ? "true (1+w)" : "false (w)");
+        } else {
+            output_hc_norm = (const float*)gguf.req("output_hc_norm.weight").data;
+            output_hc_down = upload_tensor("output_hc_down.weight");
+            output_hc_up   = upload_tensor("output_hc_up.weight");
+            per_layer_embd_cpu = gguf.req("per_layer_token_embd.weight");
+            printf("[ENGINE] qwen4exp: HC head mixer, PLE layer %d, no output_norm\n", cfg.ple_layer);
+        }
 
         output_weight = upload_tensor("output.weight");
 
@@ -222,9 +245,20 @@ struct Qwen35Engine {
             std::string p = "blk." + std::to_string(l) + ".";
             auto& lw = layers[l];
             auto& st = states[l];
-            lw.is_full_attn = ((l + 1) % cfg.full_attn_interval == 0);
-            lw.attn_norm      = (const float*)gguf.req(p + "attn_norm.weight").data;
-            lw.post_attn_norm = (const float*)gguf.req(p + "post_attention_norm.weight").data;
+            if (cfg.is_qwen4()) {
+                lw.is_full_attn = cfg.recurrent_layers.empty() ? ((l + 1) % cfg.full_attn_interval == 0)
+                                                               : !cfg.recurrent_layers[l];
+                lw.hc_attn_norm = (const float*)gguf.req(p + "hc_attn_norm.weight").data;
+                lw.hc_ffn_norm  = (const float*)gguf.req(p + "hc_ffn_norm.weight").data;
+                lw.hc_attn_down_inject = upload_tensor(p + "hc_attn_down_inject.weight");
+                lw.hc_attn_up          = upload_tensor(p + "hc_attn_up.weight");
+                lw.hc_ffn_down_inject  = upload_tensor(p + "hc_ffn_down_inject.weight");
+                lw.hc_ffn_up           = upload_tensor(p + "hc_ffn_up.weight");
+            } else {
+                lw.is_full_attn = ((l + 1) % cfg.full_attn_interval == 0);
+                lw.attn_norm      = (const float*)gguf.req(p + "attn_norm.weight").data;
+                lw.post_attn_norm = (const float*)gguf.req(p + "post_attention_norm.weight").data;
+            }
 
             if (lw.is_full_attn) {
                 lw.attn_q      = upload_tensor(p + "attn_q.weight");
@@ -233,9 +267,49 @@ struct Qwen35Engine {
                 lw.attn_output = upload_tensor(p + "attn_output.weight");
                 lw.attn_q_norm = (const float*)gguf.req(p + "attn_q_norm.weight").data;
                 lw.attn_k_norm = (const float*)gguf.req(p + "attn_k_norm.weight").data;
+                if (cfg.is_qwen4()) {
+                    lw.index_q_proj = upload_tensor(p + "indexer.q_proj.weight");
+                    lw.index_k_proj = upload_tensor(p + "indexer.k_proj.weight");
+                    lw.index_q_norm = (const float*)gguf.req(p + "indexer.q_norm.weight").data;
+                    lw.index_k_norm = (const float*)gguf.req(p + "indexer.k_norm.weight").data;
+                }
                 if (!skip_cpu_state) {
                     st.k_cache.assign((size_t)max_ctx * cfg.n_kv_heads * cfg.head_dim, 0.0f);
                     st.v_cache.assign((size_t)max_ctx * cfg.n_kv_heads * cfg.head_dim, 0.0f);
+                }
+            } else if (cfg.is_qwen4()) {
+                lw.attn_qkv       = upload_tensor(p + "attn_qkv_gate.weight");
+                lw.ssm_beta_alpha = upload_tensor(p + "ssm_beta_alpha.weight");
+                lw.ssm_out        = upload_tensor(p + "ssm_out.weight");
+                lw.ssm_conv1d     = (const float*)gguf.req(p + "ssm_conv1d.weight").data;
+                lw.ssm_a          = (const float*)gguf.req(p + "ssm_a").data;
+                lw.ssm_dt_bias    = (const float*)gguf.req(p + "ssm_dt.bias").data;
+                lw.ssm_norm       = (const float*)gguf.req(p + "ssm_norm.weight").data;
+                if (l == 0) {
+                    ssm_a_is_neg_exp = (lw.ssm_a[0] < 0.0f);
+                    printf("[ENGINE] blk.0.ssm_a[0]=%.4f -> ssm_a_is_neg_exp=%s\n",
+                           lw.ssm_a[0], ssm_a_is_neg_exp ? "true" : "false");
+                }
+                if (!skip_cpu_state) {
+                    uint32_t conv_dim = cfg.ssm_group_count * cfg.ssm_state_size * 2 + cfg.ssm_inner_size;
+                    st.conv_state.assign((size_t)(cfg.ssm_conv_kernel - 1) * conv_dim, 0.0f);
+                    st.ssm_state.assign((size_t)cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size, 0.0f);
+                }
+                if ((int32_t)l == cfg.ple_layer) {
+                    lw.ple_key        = upload_tensor(p + "ple_key.weight");
+                    lw.ple_value      = upload_tensor(p + "ple_value.weight");
+                    lw.ple_norm_key   = (const float*)gguf.req(p + "ple_norm_key.weight").data;
+                    lw.ple_norm_query = (const float*)gguf.req(p + "ple_norm_query.weight").data;
+                    lw.ple_norm_conv  = (const float*)gguf.req(p + "ple_norm_conv.weight").data;
+                    const auto& ct = gguf.req(p + "ple_conv1d.weight");
+                    size_t nc = (size_t)ct.dims[0] * ct.dims[1];
+                    lw.ple_conv1d_f32.resize(nc);
+                    if (ct.type == GgmlType::F16) {
+                        const uint16_t* src = (const uint16_t*)ct.data;
+                        for (size_t z = 0; z < nc; ++z) lw.ple_conv1d_f32[z] = fp16_to_fp32(src[z]);
+                    } else {
+                        std::memcpy(lw.ple_conv1d_f32.data(), ct.data, nc * sizeof(float));
+                    }
                 }
             } else {
                 lw.attn_qkv    = upload_tensor(p + "attn_qkv.weight");
@@ -273,29 +347,35 @@ struct Qwen35Engine {
             lw.down_exp_bytes = lw.down_exps_cpu.row_bytes() * lw.down_exps_cpu.dims[1];
         }
 
-        size_t slot_bytes = 0;
+        std::vector<size_t> layer_slot_bytes(cfg.n_layers, 0);
+        size_t slot_bytes = 0, sum_slot_bytes = 0;
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-            slot_bytes = std::max(slot_bytes, align16(layers[l].gate_exp_bytes) + align16(layers[l].up_exp_bytes) + align16(layers[l].down_exp_bytes));
+            layer_slot_bytes[l] = align16(layers[l].gate_exp_bytes) + align16(layers[l].up_exp_bytes) + align16(layers[l].down_exp_bytes);
+            slot_bytes = std::max(slot_bytes, layer_slot_bytes[l]);
+            sum_slot_bytes += layer_slot_bytes[l];
         }
         uint64_t res_bytes = reserve_vram_mb * 1024ULL * 1024ULL;
         VkDeviceSize avail = (vk.vram_limit_bytes > vk.vram_allocated + res_bytes)
             ? (vk.vram_limit_bytes - vk.vram_allocated - res_bytes) : 0;
-        uint32_t slots_per_layer = (uint32_t)std::min<uint64_t>(cfg.n_experts, avail / (cfg.n_layers * slot_bytes));
+        uint32_t slots_per_layer = cfg.is_qwen4()
+            ? (uint32_t)std::min<uint64_t>(cfg.n_experts, sum_slot_bytes ? avail / sum_slot_bytes : 0)
+            : (uint32_t)std::min<uint64_t>(cfg.n_experts, avail / (cfg.n_layers * slot_bytes));
         printf("[ENGINE] GPU Expert Cache: %u slots/layer (%u/%u experts cached = %.1f%%), %.1f MiB total\n",
                slots_per_layer, slots_per_layer, cfg.n_experts,
                100.0 * slots_per_layer / cfg.n_experts,
-               (double)slots_per_layer * cfg.n_layers * slot_bytes / 1048576.0);
+               (double)slots_per_layer * sum_slot_bytes / 1048576.0);
 
         if (slots_per_layer > 0) {
             for (uint32_t l = 0; l < cfg.n_layers; ++l) {
                 auto& lw = layers[l];
+                const size_t sb = cfg.is_qwen4() ? layer_slot_bytes[l] : slot_bytes;
                 lw.cache_slots = slots_per_layer;
-                lw.exp_cache_buf = vk.create_buffer((VkDeviceSize)slots_per_layer * slot_bytes,
+                lw.exp_cache_buf = vk.create_buffer((VkDeviceSize)slots_per_layer * sb,
                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
                 lw.slots.resize(slots_per_layer);
                 for (uint32_t s = 0; s < slots_per_layer; ++s) {
-                    size_t base = (size_t)s * slot_bytes;
+                    size_t base = (size_t)s * sb;
                     lw.slots[s].gate_off = base;
                     lw.slots[s].up_off   = base + align16(lw.gate_exp_bytes);
                     lw.slots[s].down_off = base + align16(lw.gate_exp_bytes) + align16(lw.up_exp_bytes);
@@ -324,13 +404,21 @@ struct Qwen35Engine {
         for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin((float)i * 0.013f) * 0.25f;
 
         struct TestCase { const char* name; const GpuTensor* gpu; std::string tname; };
-        std::vector<TestCase> cases = {
-            {"Q8_0 (blk.0.ssm_out)",      &layers[0].ssm_out,        "blk.0.ssm_out.weight"},
-            {"Q5_K (blk.0.attn_qkv)",     &layers[0].attn_qkv,       "blk.0.attn_qkv.weight"},
-            {"IQ3_S (blk.0.attn_gate)",   &layers[0].attn_gate,      "blk.0.attn_gate.weight"},
-            {"Q4_K (blk.3.attn_output)",  &layers[3].attn_output,    "blk.3.attn_output.weight"},
-            {"Q6_K (blk.3.attn_q)",       &layers[3].attn_q,         "blk.3.attn_q.weight"},
-        };
+        std::vector<TestCase> cases = cfg.is_qwen4()
+            ? std::vector<TestCase>{
+                {"Q8_0 (blk.0.ssm_out)",      &layers[0].ssm_out,        "blk.0.ssm_out.weight"},
+                {"Q6_K (blk.0.attn_qkv_gate)", &layers[0].attn_qkv,      "blk.0.attn_qkv_gate.weight"},
+                {"Q8_0 (blk.0.ssm_beta_alpha)", &layers[0].ssm_beta_alpha, "blk.0.ssm_beta_alpha.weight"},
+                {"Q8_0 (blk.3.attn_output)",  &layers[3].attn_output,    "blk.3.attn_output.weight"},
+                {"Q8_0 (blk.3.attn_q)",       &layers[3].attn_q,         "blk.3.attn_q.weight"},
+            }
+            : std::vector<TestCase>{
+                {"Q8_0 (blk.0.ssm_out)",      &layers[0].ssm_out,        "blk.0.ssm_out.weight"},
+                {"IQ3_S (blk.0.attn_gate)",   &layers[0].attn_gate,      "blk.0.attn_gate.weight"},
+                {"Q5_K (blk.0.attn_qkv)",     &layers[0].attn_qkv,       "blk.0.attn_qkv.weight"},
+                {"Q4_K (blk.3.attn_output)",  &layers[3].attn_output,    "blk.3.attn_output.weight"},
+                {"Q6_K (blk.3.attn_q)",       &layers[3].attn_q,         "blk.3.attn_q.weight"},
+            };
 
         bool all_ok = true;
         for (const auto& tc : cases) {

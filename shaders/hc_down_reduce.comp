@@ -1,0 +1,29 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufP { float partin[]; };
+layout(std430, binding = 1) readonly buffer BufUnused { float unused[]; };
+layout(std430, binding = 2) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint split;
+    uint lo_n;
+    float scale;
+    uint y_stride;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= pc.M) return;
+    uint bt = gl_WorkGroupID.y;
+    float acc = 0.0;
+    for (uint sp = 0u; sp < pc.split; ++sp) acc += partin[(bt * pc.split + sp) * pc.M + row];
+    acc *= pc.scale;
+    if (row < pc.lo_n) acc = acc / (1.0 + exp(-acc));
+    y[bt * pc.y_stride + row] = acc;
+}

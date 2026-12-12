@@ -1,0 +1,79 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "qsa_rope.glsl"
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RawKeys { float rawk[]; };
+layout(std430, binding = 1) buffer PooledKeys { uint pooled[]; };
+layout(std430, binding = 2) readonly buffer NormW { float nw[]; };
+layout(std430, binding = 3) readonly buffer TailState { float acc[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint nb;
+    uint first_pool;
+    uint pool_cap;
+    uint pool_pairs;
+    float rms_eps;
+    float rope_theta;
+} pc;
+
+shared float s_key[128];
+shared float s_red[16];
+
+float wg_sum(float v) {
+    float r = subgroupAdd(v);
+    if (subgroupElect()) s_red[gl_SubgroupID] = r;
+    barrier();
+    float total = 0.0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) total += s_red[s];
+    return total;
+}
+
+void main() {
+    uint pool = pc.first_pool + gl_WorkGroupID.x;
+    uint d = gl_LocalInvocationID.x;
+    if (pool >= pc.pool_cap) return;
+
+    uint first_pos = pool * 4u;
+    uint end_pos = first_pos + 3u;
+    float sum = 0.0;
+    if ((pc.pos0 & 3u) != 0u && pool == (pc.pos0 >> 2u)) sum = acc[d];
+    for (uint pos = max(first_pos, pc.pos0); pos <= end_pos; ++pos) {
+        sum += rawk[(pos - pc.pos0) * 128u + d];
+    }
+
+    float mean = sum * 0.25;
+    float ss = wg_sum(mean * mean);
+    float x = mean * inversesqrt(ss / 128.0 + pc.rms_eps) * nw[d];
+    s_key[d] = x;
+    barrier();
+
+    float xr = s_key[d];
+    if (d < 32u) {
+        float freq = qsa_rope_freq(d, pc.rope_theta);
+        float ang = float(first_pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        xr = s_key[d] * c - s_key[d + 32u] * s;
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float freq = qsa_rope_freq(p, pc.rope_theta);
+        float ang = float(first_pos) * freq;
+        vec2 cs = qsa_sincos(ang);
+        float c = cs.x, s = cs.y;
+        xr = s_key[p] * s + s_key[d] * c;
+    }
+
+    uint wi = d * pc.pool_pairs + (pool >> 1u);
+    uint bits = packHalf2x16(vec2(xr, 0.0)) & 0xffffu;
+    if ((pool & 1u) == 0u) {
+        atomicAnd(pooled[wi], 0xffff0000u);
+        atomicOr(pooled[wi], bits);
+    } else {
+        atomicAnd(pooled[wi], 0x0000ffffu);
+        atomicOr(pooled[wi], bits << 16u);
+    }
+}

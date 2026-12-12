@@ -1,0 +1,119 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Scores { float scores[]; };
+layout(std430, binding = 1) buffer Selection { uint sel[]; };
+layout(std430, binding = 2) readonly buffer Dummy0 { uint dummy0[]; };
+layout(std430, binding = 3) readonly buffer Dummy1 { uint dummy1[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint pool_cap;
+    uint score_stride;
+    uint sel_stride;
+} pc;
+
+shared uint s_hist[256];
+shared uint s_prefix;
+shared uint s_greater;
+shared uint s_remaining;
+shared uint s_byte;
+shared uint s_higher;
+shared uvec2 s_sg[64];
+
+uint order_key(float x) {
+    uint u = floatBitsToUint(x);
+    return (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint bt = gl_WorkGroupID.x;
+    uint pos = pc.pos0 + bt;
+    uint nvis = min((pos + 1u) >> 2u, pc.pool_cap);
+    uint nwant = min(nvis, 512u);
+    uint row = bt * pc.score_stride;
+    uint outrow = bt * pc.sel_stride;
+
+    for (uint i = nwant + tid; i < 512u; i += 1024u) sel[outrow + i] = 0xffffffffu;
+
+    if (tid == 0u) {
+        s_prefix = 0u;
+        s_greater = 0u;
+        s_remaining = nwant;
+    }
+    barrier();
+
+    if (nwant != 0u) {
+        for (uint pass = 0u; pass < 4u; ++pass) {
+            uint shift = 24u - pass * 8u;
+            for (uint z = tid; z < 256u; z += 1024u) s_hist[z] = 0u;
+            barrier();
+
+            uint prefix = s_prefix;
+            uint mask = shift == 24u ? 0u : (0xffffffffu << (shift + 8u));
+            for (uint i = tid; i < nvis; i += 1024u) {
+                uint key = order_key(scores[row + i]);
+                if ((key & mask) == prefix) {
+                    atomicAdd(s_hist[(key >> shift) & 255u], 1u);
+                }
+            }
+            barrier();
+
+            if (tid == 0u) {
+                uint cumulative = 0u;
+                uint chosen = 0u;
+                uint higher = 0u;
+                for (int bin = 255; bin >= 0; --bin) {
+                    uint count = s_hist[uint(bin)];
+                    if (cumulative + count >= s_remaining) {
+                        chosen = uint(bin);
+                        higher = cumulative;
+                        break;
+                    }
+                    cumulative += count;
+                }
+                s_byte = chosen;
+                s_higher = higher;
+            }
+            barrier();
+
+            uint byte = s_byte;
+            uint higher = s_higher;
+            if (tid == 0u) {
+                s_greater += higher;
+                s_remaining -= higher;
+                s_prefix |= byte << shift;
+            }
+            barrier();
+        }
+
+        uint threshold = s_prefix;
+        uint ngreater = s_greater;
+        uint needtie = s_remaining;
+        uvec2 cnt = uvec2(0u);
+        for (uint i = tid; i < nvis; i += 1024u) {
+            uint key = order_key(scores[row + i]);
+            cnt += uvec2(key > threshold ? 1u : 0u, key == threshold ? 1u : 0u);
+        }
+        uvec2 p = subgroupExclusiveAdd(cnt);
+        uvec2 tot = subgroupAdd(cnt);
+        if (subgroupElect()) s_sg[gl_SubgroupID] = tot;
+        barrier();
+        for (uint s = 0u; s < gl_SubgroupID; ++s) p += s_sg[s];
+
+        for (uint i = tid; i < nvis; i += 1024u) {
+            uint key = order_key(scores[row + i]);
+            if (key > threshold) {
+                sel[outrow + p.x] = i;
+                ++p.x;
+            } else if (key == threshold) {
+                if (p.y < needtie) sel[outrow + ngreater + p.y] = i;
+                ++p.y;
+            }
+        }
+    }
+}

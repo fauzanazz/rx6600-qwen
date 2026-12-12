@@ -1,0 +1,64 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufCache { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufRoute { float rout[]; };
+layout(std430, binding = 2) readonly buffer BufAct   { float act[]; };
+layout(std430, binding = 3)          buffer BufY     { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint slot_stride;
+    uint down_rel_off;
+    uint K_use;
+} pc;
+
+#include "iq4nl_values.glsl"
+
+uint read_u8(uint bo) { return (w[bo >> 2u] >> ((bo & 3u) * 8u)) & 0xFFu; }
+uint read_u16(uint bo) { return read_u8(bo) | (read_u8(bo + 1u) << 8u); }
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
+    uint bt  = gl_WorkGroupID.y;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sub = tid >> 2u;
+    uint l   = tid & 3u;
+    uint nb  = pc.K >> 8u;
+
+    float grand = 0.0;
+    for (uint k = 0u; k < pc.K_use; ++k) {
+        uint slot = floatBitsToUint(rout[bt * 32u + k]);
+        float wk  = rout[bt * 32u + 8u + k];
+        if (wk == 0.0) continue;
+        uint row_base = slot * pc.slot_stride + pc.down_rel_off + row * nb * 136u;
+        uint abase = (bt * 8u + k) * pc.K;
+        float sum = 0.0;
+        for (uint ib = 0u; ib < nb; ++ib) {
+            uint bo = row_base + ib * 136u;
+            float d = unpackHalf2x16(read_u16(bo)).x;
+            uint sc_l = read_u8(bo + 4u + (sub >> 1u));
+            uint sc_h = read_u16(bo + 2u);
+            uint nib4 = ((sub & 1u) == 0u) ? (sc_l & 0xFu) : (sc_l >> 4u);
+            uint ls = nib4 | (((sc_h >> (2u * sub)) & 3u) << 4u);
+            float dl = d * float(int(ls) - 32);
+            uint qbase = bo + 8u + sub * 16u + (l & 1u) * 8u;
+            bool hi = l >= 2u;
+            uint x0 = abase + ib * 256u + tid * 8u;
+            float s = 0.0;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint qb = read_u8(qbase + j);
+                uint nib = hi ? (qb >> 4u) : (qb & 0xFu);
+                s += float(kvalues_iq4nl[nib]) * act[x0 + j];
+            }
+            sum += dl * s;
+        }
+        grand += wk * subgroupClusteredAdd(sum, 32u);
+    }
+    if (tid == 0u) y[bt * pc.M + row] += grand;
+}

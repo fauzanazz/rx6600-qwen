@@ -1,0 +1,189 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// fp16 K/V variant of op_full_attn for qwen4: same interfaces, fp32 scores.
+// kv layout per layer: K region max_ctx*256 u32 then V region max_ctx*256 u32;
+// per token 256 u32 (2 heads x 128 u32 of packed fp16), head at +kvh*128.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufQKV   { float qkv[]; };
+layout(std430, binding = 1)           buffer BufKV    { uint  kv_u32[]; };
+layout(std430, binding = 2) readonly  buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) writeonly buffer BufPart  { float part[]; };
+
+layout(push_constant) uniform PC {
+    uint pos;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint chunk_size;
+} pc;
+
+shared float s_qf[2048];
+shared float s_k[256];
+shared float s_v[256];
+shared float s_red[72];
+shared vec4  s_p4[512];
+shared float s_tm[64];
+shared float s_ts[64];
+shared float s_ss[64];
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint d   = gl_LocalInvocationID.x;
+
+    float qv[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) qv[hh] = qkv[(kvh * 8u + hh) * 512u + d];
+    float kv = qkv[pc.k_off + kvh * 256u + d];
+    float vv = qkv[pc.v_off + kvh * 256u + d];
+
+    uint sg  = gl_SubgroupID;
+    uint nsg = gl_NumSubgroups;
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        float r = subgroupAdd(qv[hh] * qv[hh]);
+        if (subgroupElect()) s_red[sg * 9u + hh] = r;
+    }
+    float rk = subgroupAdd(kv * kv);
+    if (subgroupElect()) s_red[sg * 9u + 8u] = rk;
+    barrier();
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        float tot = 0.0;
+        for (uint s = 0u; s < nsg; ++s) tot += s_red[s * 9u + hh];
+        float q_inv = inversesqrt(tot / 256.0 + pc.rms_eps);
+        s_qf[hh * 256u + d] = qv[hh] * q_inv * nw[pc.norm_off + d];
+    }
+    float ktot = 0.0;
+    for (uint s = 0u; s < nsg; ++s) ktot += s_red[s * 9u + 8u];
+    float k_inv = inversesqrt(ktot / 256.0 + pc.rms_eps);
+    kv = kv * k_inv * nw[pc.norm_off + 256u + d];
+
+    s_k[d] = kv;
+    s_v[d] = vv;
+    barrier();
+
+    float q_rot[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qf[hh * 256u + d];
+    float k_rot = s_k[d];
+    if (d < 32u) {
+        float freq = 1.0 / pow(pc.rope_theta, float(2u * d) / 64.0);
+        float ang  = float(pc.pos) * freq;
+        float c = cos(ang), s = sin(ang);
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qf[hh * 256u + d] * c - s_qf[hh * 256u + d + 32u] * s;
+        k_rot = s_k[d] * c - s_k[d + 32u] * s;
+    } else if (d < 64u) {
+        uint p = d - 32u;
+        float freq = 1.0 / pow(pc.rope_theta, float(2u * p) / 64.0);
+        float ang  = float(pc.pos) * freq;
+        float c = cos(ang), s = sin(ang);
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) q_rot[hh] = s_qf[hh * 256u + p] * s + s_qf[hh * 256u + d] * c;
+        k_rot = s_k[p] * s + s_k[d] * c;
+    }
+    barrier();
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) s_qf[hh * 256u + d] = q_rot[hh];
+    s_k[d] = k_rot;
+    barrier();
+
+    float self_sc[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        float ps = subgroupAdd(q_rot[hh] * k_rot);
+        if (subgroupElect()) s_ss[sg * 8u + hh] = ps;
+    }
+
+    uint k_layer_base = pc.kv_off;
+    uint v_layer_base = pc.kv_off + pc.max_ctx * 256u;
+    if (gl_WorkGroupID.y == 0u && d < 128u) {
+        uint krow = k_layer_base + pc.pos * 256u + kvh * 128u;
+        uint vrow = v_layer_base + pc.pos * 256u + kvh * 128u;
+        kv_u32[krow + d] = packHalf2x16(vec2(s_k[d * 2u], s_k[d * 2u + 1u]));
+        kv_u32[vrow + d] = packHalf2x16(vec2(s_v[d * 2u], s_v[d * 2u + 1u]));
+    }
+    barrier();
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        self_sc[hh] = 0.0;
+        for (uint s = 0u; s < nsg; ++s) self_sc[hh] += s_ss[s * 8u + hh];
+    }
+
+    float scale = inversesqrt(256.0);
+    uint total = pc.pos + 1u;
+    uint csize = (pc.chunk_size == 0u) ? total : pc.chunk_size;
+    uint cstart = gl_WorkGroupID.y * csize;
+    uint cend = min(cstart + csize, total);
+    uint kbase = k_layer_base + kvh * 128u;
+    uint vbase = v_layer_base + kvh * 128u;
+
+    float m_run[8], l_run[8], acc[8];
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) { m_run[hh] = -1e30; l_run[hh] = 0.0; acc[hh] = 0.0; }
+
+    for (uint t0 = cstart; t0 < cend; t0 += 256u) {
+        uint n = min(256u, cend - t0);
+        uint t = t0 + d;
+        float sc[8];
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] = 0.0;
+        if (t == pc.pos) {
+            [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) sc[hh] = self_sc[hh];
+        } else if (d < n) {
+            uint krow = kbase + t * 256u;
+            for (uint i = 0u; i < 128u; ++i) {
+                vec2 k2 = unpackHalf2x16(kv_u32[krow + i]);
+                uint d0 = i * 2u;
+                [[unroll]] for (uint hh = 0u; hh < 8u; ++hh)
+                    sc[hh] += s_qf[hh * 256u + d0] * k2.x + s_qf[hh * 256u + d0 + 1u] * k2.y;
+            }
+        }
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+            sc[hh] = (d < n) ? sc[hh] * scale : -1e30;
+            float mx = subgroupMax(sc[hh]);
+            if (subgroupElect()) s_tm[sg * 8u + hh] = mx;
+        }
+        barrier();
+        float p[8];
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+            float mx = m_run[hh];
+            for (uint s = 0u; s < nsg; ++s) mx = max(mx, s_tm[s * 8u + hh]);
+            p[hh] = (d < n) ? exp(sc[hh] - mx) : 0.0;
+            float f = exp(m_run[hh] - mx);
+            l_run[hh] *= f;
+            acc[hh] *= f;
+            m_run[hh] = mx;
+            float ps = subgroupAdd(p[hh]);
+            if (subgroupElect()) s_ts[sg * 8u + hh] = ps;
+        }
+        s_p4[d * 2u] = vec4(p[0], p[1], p[2], p[3]);
+        s_p4[d * 2u + 1u] = vec4(p[4], p[5], p[6], p[7]);
+        barrier();
+        [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+            float ts = 0.0;
+            for (uint s = 0u; s < nsg; ++s) ts += s_ts[s * 8u + hh];
+            l_run[hh] += ts;
+        }
+        uint nq = (t0 + n == total) ? n - 1u : n;
+        bool hi = (d & 1u) != 0u;
+        for (uint j = 0u; j < n; ++j) {
+            float v;
+            if (j == nq && t0 + n == total) v = s_v[d];
+            else {
+                vec2 u2 = unpackHalf2x16(kv_u32[vbase + (t0 + j) * 256u + (d >> 1u)]);
+                v = hi ? u2.y : u2.x;
+            }
+            vec4 pa = s_p4[j * 2u], pb = s_p4[j * 2u + 1u];
+            acc[0] += pa.x * v; acc[1] += pa.y * v; acc[2] += pa.z * v; acc[3] += pa.w * v;
+            acc[4] += pb.x * v; acc[5] += pb.y * v; acc[6] += pb.z * v; acc[7] += pb.w * v;
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint hh = 0u; hh < 8u; ++hh) {
+        uint slot = (kvh * 8u + hh) * 64u + gl_WorkGroupID.y;
+        part[slot * 256u + d] = acc[hh];
+        if (d == 0u) {
+            part[262144u + slot] = m_run[hh];
+            part[262144u + 1024u + slot] = l_run[hh];
+        }
+    }
+}

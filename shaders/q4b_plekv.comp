@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufKeyW { uint keyw[]; };
+layout(std430, binding = 1) readonly buffer BufValW { uint valw[]; };
+layout(std430, binding = 2) readonly buffer BufX { float x[]; };
+layout(std430, binding = 3) buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, B, y_stride, x_stride, add_mode, key_rows, pad;
+} pc;
+
+shared float Ws[16u * 68u];
+shared float Xs[16u * 36u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint b0 = gl_WorkGroupID.y * 32u;
+    uint tr = tid / 8u;
+    uint tb = tid % 8u;
+    precise vec4 acc[4u];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = vec4(0.0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint e = tid + j * 128u;
+            uint r = e >> 3u;
+            uint pair = e & 7u;
+            uint row = m0 + r;
+            uint packed = 0u;
+            if (row < pc.M) {
+                bool is_key = row < pc.key_rows;
+                uint wrow = is_key ? row : row - pc.key_rows;
+                uint byte = wrow * pc.K * 2u + (k0 + pair * 2u) * 2u;
+                packed = is_key ? keyw[byte >> 2u] : valw[byte >> 2u];
+            }
+            Ws[(pair * 2u) * 68u + r] = uintBitsToFloat(packed << 16u);
+            Ws[(pair * 2u + 1u) * 68u + r] = uintBitsToFloat(packed & 0xffff0000u);
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint e = tid + j * 128u;
+            uint t = e >> 4u;
+            uint kk = e & 15u;
+            uint tok = b0 + t;
+            uint k = k0 + kk;
+            Xs[kk * 36u + t] = (tok < pc.B && k < pc.K) ? x[tok * pc.x_stride + k] : 0.0;
+        }
+        barrier();
+        precise vec4 part[4u];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) part[r] = vec4(0.0);
+        [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
+            vec4 xv = vec4(Xs[kk * 36u + tb * 4u], Xs[kk * 36u + tb * 4u + 1u],
+                           Xs[kk * 36u + tb * 4u + 2u], Xs[kk * 36u + tb * 4u + 3u]);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r)
+                part[r] = fma(vec4(Ws[kk * 68u + tr * 4u + r]), xv, part[r]);
+        }
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] += part[r];
+        barrier();
+    }
+
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        uint row = m0 + tr * 4u + r;
+        if (row >= pc.M) continue;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint tok = b0 + tb * 4u + t;
+            if (tok >= pc.B) continue;
+            uint yi = tok * pc.y_stride + row;
+            if (pc.add_mode != 0u) y[yi] += acc[r][t];
+            else y[yi] = acc[r][t];
+        }
+    }
+}

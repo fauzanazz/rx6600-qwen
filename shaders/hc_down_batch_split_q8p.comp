@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX { float x[]; };
+layout(std430, binding = 2) writeonly buffer BufP { float partout[]; };
+
+layout(push_constant) uniform PC {
+    uint M, K, B, x_stride, w_off_bytes, split, chunk_blocks, pad;
+} pc;
+
+shared float Ws[32u * 68u];
+shared float Xs[32u * 36u];
+
+uint read_u32u(uint bo) {
+    uint wi = bo >> 2u;
+    if ((bo & 3u) == 0u) return w[wi];
+    return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
+}
+
+vec4 dequant4(uint qw, float d) {
+    int q0 = bitfieldExtract(int(qw), 0, 8);
+    int q1 = bitfieldExtract(int(qw), 8, 8);
+    int q2 = bitfieldExtract(int(qw), 16, 8);
+    int q3 = bitfieldExtract(int(qw), 24, 8);
+    return vec4(float(q0), float(q1), float(q2), float(q3)) * d;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint m0 = gl_WorkGroupID.x * 64u;
+    uint b0 = gl_WorkGroupID.y * 32u;
+    uint sp = gl_WorkGroupID.z;
+    uint tr = tid / 8u;
+    uint tb = tid % 8u;
+    uint nb = pc.K >> 5u;
+
+    precise vec4 acc[4u];
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] = vec4(0.0);
+
+    uint k_begin = sp * pc.chunk_blocks * 32u;
+    uint k_end = min(pc.K, k_begin + pc.chunk_blocks * 32u);
+    for (uint k0 = k_begin; k0 < k_end; k0 += 32u) {
+        uint kb = k0 >> 5u;
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint e = tid + j * 128u;
+            uint r = e >> 3u;
+            uint qi = e & 7u;
+            uint row = m0 + r;
+            vec4 v = vec4(0.0);
+            if (row < pc.M) {
+                uint rb = pc.w_off_bytes + row * nb * 34u;
+                float d = unpackHalf2x16(read_u32u(rb + kb * 2u)).x;
+                uint qw = w[(rb >> 2u) + nb / 2u + kb * 8u + qi];
+                v = dequant4(qw, d);
+            }
+            uint kk = qi * 4u;
+            Ws[(kk + 0u) * 68u + r] = v.x;
+            Ws[(kk + 1u) * 68u + r] = v.y;
+            Ws[(kk + 2u) * 68u + r] = v.z;
+            Ws[(kk + 3u) * 68u + r] = v.w;
+        }
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            uint e = tid + j * 128u;
+            uint t = e >> 5u;
+            uint kk = e & 31u;
+            uint tok = b0 + t;
+            Xs[kk * 36u + t] = (tok < pc.B) ? x[tok * pc.x_stride + k0 + kk] : 0.0;
+        }
+        barrier();
+
+        precise vec4 part[4u];
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) part[r] = vec4(0.0);
+        [[unroll]] for (uint kk = 0u; kk < 32u; ++kk) {
+            vec4 xv = vec4(Xs[kk * 36u + tb * 4u], Xs[kk * 36u + tb * 4u + 1u],
+                           Xs[kk * 36u + tb * 4u + 2u], Xs[kk * 36u + tb * 4u + 3u]);
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                part[r] = fma(vec4(Ws[kk * 68u + tr * 4u + r]), xv, part[r]);
+            }
+        }
+        [[unroll]] for (uint r = 0u; r < 4u; ++r) acc[r] += part[r];
+        barrier();
+    }
+
+    [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        uint row = m0 + tr * 4u + r;
+        if (row >= pc.M) continue;
+        [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+            uint tok = b0 + tb * 4u + t;
+            if (tok >= pc.B) continue;
+            partout[(tok * pc.split + sp) * pc.M + row] = acc[r][t];
+        }
+    }
+}

@@ -1,0 +1,80 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufQKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer BufKV { uint kv_u32[]; };
+layout(std430, binding = 2) readonly buffer BufNorms { float nw[]; };
+layout(std430, binding = 3) buffer BufIO { uint io_u[]; };
+
+layout(push_constant) uniform PC {
+    uint pos0;
+    uint max_ctx;
+    uint k_off;
+    uint v_off;
+    uint kv_off;
+    uint norm_off;
+    float rms_eps;
+    float rope_theta;
+    uint nb;
+    uint sel_off;
+    uint out_off;
+    uint pool_cap;
+    uint nsplit;
+    uint part_off;
+    uint had;
+} pc;
+
+shared float s_acc[2048];
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint bt = gl_WorkGroupID.y;
+    uint d = gl_LocalInvocationID.x;
+    uint qkv_base = bt * 16384u;
+    uint tok_base = pc.part_off + (bt * 2u + kvh) * pc.nsplit * 2064u;
+
+    float acc[8];
+    float invl[8];
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        float m = -1e30;
+        float l = 0.0;
+        float a = 0.0;
+        for (uint sp = 0u; sp < pc.nsplit; ++sp) {
+            uint base = tok_base + sp * 2064u;
+            float mp = uintBitsToFloat(io_u[base + hh * 2u]);
+            float lp = uintBitsToFloat(io_u[base + hh * 2u + 1u]);
+            float ap = uintBitsToFloat(io_u[base + 16u + hh * 256u + d]);
+            float mx = max(m, mp);
+            a = a * exp(m - mx) + ap * exp(mp - mx);
+            l = l * exp(m - mx) + lp * exp(mp - mx);
+            m = mx;
+        }
+        acc[hh] = a;
+        invl[hh] = l > 0.0 ? 1.0 / l : 0.0;
+    }
+
+    if (pc.had != 0u) {
+        for (uint hh = 0u; hh < 8u; ++hh) s_acc[hh * 256u + d] = acc[hh];
+        barrier();
+        for (uint st = 1u; st < 64u; st <<= 1u) {
+            float a[8], b[8];
+            for (uint hh = 0u; hh < 8u; ++hh) {
+                a[hh] = s_acc[hh * 256u + d];
+                b[hh] = s_acc[hh * 256u + (d ^ st)];
+            }
+            barrier();
+            bool sub = (d & st) != 0u;
+            for (uint hh = 0u; hh < 8u; ++hh) s_acc[hh * 256u + d] = sub ? (b[hh] - a[hh]) : (a[hh] + b[hh]);
+            barrier();
+        }
+        for (uint hh = 0u; hh < 8u; ++hh) acc[hh] = s_acc[hh * 256u + d] * 0.125;
+    }
+
+    for (uint hh = 0u; hh < 8u; ++hh) {
+        uint h = kvh * 8u + hh;
+        float gate = qkv[qkv_base + h * 512u + 256u + d];
+        float sig = 1.0 / (1.0 + exp(-gate));
+        io_u[pc.out_off + bt * 4096u + h * 256u + d] = floatBitsToUint(acc[hh] * invl[hh] * sig);
+    }
+}

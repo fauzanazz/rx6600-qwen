@@ -1,0 +1,86 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufLo { vec4 lo[]; };
+layout(std430, binding = 2) readonly buffer BufXn { float xn[]; };
+layout(std430, binding = 3) writeonly buffer BufY { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint K;
+    uint w_off_bytes;
+    uint xn_stride;
+    uint y_stride;
+    uint hidden;
+    uint lo_stride;
+    uint pad1;
+    uint w_bytes;
+} pc;
+
+#define IPG 4u
+
+shared float contrib[4u][IPG][4u];
+
+uint read_u32u(uint bo) {
+    uint wi = bo >> 2u;
+    if ((bo & 3u) == 0u) return w[wi];
+    return (w[wi] >> 16u) | (w[wi + 1u] << 16u);
+}
+
+vec4 dequant4(uint qw, float d) {
+    int q0 = bitfieldExtract(int(qw), 0, 8);
+    int q1 = bitfieldExtract(int(qw), 8, 8);
+    int q2 = bitfieldExtract(int(qw), 16, 8);
+    int q3 = bitfieldExtract(int(qw), 24, 8);
+    return vec4(float(q0), float(q1), float(q2), float(q3)) * d;
+}
+
+float blk(uint row_base, uint nb, uint ib, uint qi, uint bt) {
+    float d = unpackHalf2x16(read_u32u(row_base + ib * 2u)).x;
+    uint qw = w[row_base / 4u + nb / 2u + ib * 8u + qi];
+    vec4 xv = lo[(bt * (pc.lo_stride / 4u) + ib * 8u + qi)];
+    return dot(dequant4(qw, d), xv);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint vsub = tid >> 5u;
+    uint lane = tid & 31u;
+    uint s = lane >> 3u;
+    uint qi = lane & 7u;
+    uint bt = gl_WorkGroupID.y;
+    uint nb = pc.K >> 5u;
+    uint obase = gl_WorkGroupID.x * 4u * IPG + vsub * IPG;
+
+    for (uint ii = 0u; ii < IPG; ++ii) {
+        uint i = obase + ii;
+        uint row = i * 4u + s;
+        uint row_base = pc.w_off_bytes + row * nb * 34u;
+        float sum = 0.0;
+        // 4 blocks per step keep more loads in flight; summation order unchanged
+        uint ib = 0u;
+        for (; ib + 4u <= nb; ib += 4u) {
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) sum += blk(row_base, nb, ib + u, qi, bt);
+        }
+        for (; ib < nb; ++ib) sum += blk(row_base, nb, ib, qi, bt);
+        float tot = subgroupClusteredAdd(sum, 8u);
+        if (qi == 0u) {
+            float sig = 1.0 / (1.0 + exp(-tot));
+            contrib[vsub][ii][s] = xn[bt * pc.xn_stride + s * pc.hidden + i] * sig * 0.25;
+        }
+    }
+    barrier();
+
+    if (tid < 4u * IPG) {
+        uint v = tid / IPG;
+        uint ii = tid % IPG;
+        float acc = contrib[v][ii][0u];
+        acc += contrib[v][ii][1u];
+        acc += contrib[v][ii][2u];
+        acc += contrib[v][ii][3u];
+        y[bt * pc.y_stride + gl_WorkGroupID.x * 4u * IPG + tid] = acc;
+    }
+}

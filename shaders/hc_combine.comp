@@ -1,0 +1,27 @@
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BufR { float res[]; };
+layout(std430, binding = 1) readonly buffer BufB { float blk[]; };
+layout(std430, binding = 2) readonly buffer BufInj { float inj[]; };
+
+layout(push_constant) uniform PC {
+    uint inj_off;
+    uint r_stride;
+    uint b_stride;
+    uint inj_stride;
+} pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= 2048u) return;
+    uint bt = gl_WorkGroupID.y;
+    uint rb = bt * pc.r_stride;
+    uint bb = bt * pc.b_stride + i;
+    uint ib = bt * pc.inj_stride + pc.inj_off;
+    for (uint s = 0u; s < 4u; ++s) {
+        float w = 2.0 / (1.0 + exp(-inj[ib + s]));
+        res[rb + s * 2048u + i] += blk[bb] * w;
+    }
+}

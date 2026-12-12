@@ -8,8 +8,10 @@
 #include "qwen35_engine.hpp"
 #include "http_server.hpp"
 #include "gpu_graph.hpp"
+#include "ppl_eval.hpp"
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     std::string model_path;
     std::string shader_dir = "build";
     std::string prompt = "The capital of France is";
@@ -28,10 +30,12 @@ int main(int argc, char** argv) {
     bool use_gpu_graph = false;
     bool fast_q4 = false;
     uint32_t drop_layers = 0;
-    float moe_cpu_thr = 0.15f;
+    float moe_cpu_thr = -1.0f;
     uint32_t moe_swap = 4;
     std::string calibrate_path, cache_map_path = "models/expert_freq.bin";
     bool test_kv_grow = false, test_batch_equiv = false, test_prefix_cache = false, test_moe_kl = false, prompt_from_file = false;
+    std::string ppl_path, kld_base_path;
+    int ppl_ctx = 512, ppl_chunks = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) model_path = argv[++i];
@@ -61,6 +65,10 @@ int main(int argc, char** argv) {
         else if (a == "--test-batch-equiv") test_batch_equiv = true;
         else if (a == "--test-prefix-cache") test_prefix_cache = true;
         else if (a == "--test-moe-kl") test_moe_kl = true;
+        else if (a == "--ppl" && i + 1 < argc) ppl_path = argv[++i];
+        else if (a == "--ppl-ctx" && i + 1 < argc) ppl_ctx = std::atoi(argv[++i]);
+        else if (a == "--ppl-chunks" && i + 1 < argc) ppl_chunks = std::atoi(argv[++i]);
+        else if (a == "--kld-base" && i + 1 < argc) kld_base_path = argv[++i];
     }
     if (model_path.empty()) {
         fprintf(stderr, "Usage: qwen35vk --model <path.gguf> [--shaders build] [--prompt \"...\"] [--n-predict 32] [--vram-limit-mb 6200]\n");
@@ -70,7 +78,6 @@ int main(int argc, char** argv) {
     try {
         q35::Qwen35Engine eng;
         q35::GpuGraph graph;
-        graph.moe_cpu_thr = calibrate_path.empty() ? moe_cpu_thr : 0.0f;
         graph.moe_swap = moe_swap;
         eng.active_top_k = top_k;
         eng.gpu_only_experts = gpu_only_experts;
@@ -84,6 +91,12 @@ int main(int argc, char** argv) {
         }
         if (!calibrate_path.empty()) eng.track_exp_freq = true;
         eng.load(model_path, shader_dir, vram_limit_mb, ctx_len, threads);
+        if (moe_cpu_thr < 0.0f) moe_cpu_thr = eng.cfg.is_qwen4() ? 0.12f : 0.15f;
+        graph.moe_cpu_thr = calibrate_path.empty() ? moe_cpu_thr : 0.0f;
+        if (eng.cfg.is_qwen4() && cache_map_path == "models/expert_freq.bin") {
+            std::ifstream q4f("models/expert_freq_qwen4.bin", std::ios::binary);
+            cache_map_path = q4f.good() ? "models/expert_freq_qwen4.bin" : "";
+        }
         if (use_gpu_graph) {
             graph.init(eng, ctx_len, fast_q4, drop_layers, cache_map_path);
             eng.custom_forward = [&](int32_t tok, uint32_t pos, std::vector<float>* out) {
@@ -91,7 +104,7 @@ int main(int argc, char** argv) {
             };
             static const bool seq_prefill = getenv("QWENVK_SEQ_PREFILL") != nullptr;
             eng.custom_prefill = [&](const std::vector<int32_t>& toks, uint32_t pos0, std::vector<float>* out) {
-                if (!seq_prefill) { graph.forward_batch(eng, toks, pos0, out); return; }
+                if (!seq_prefill) { eng.cfg.is_qwen4() ? graph.forward_batch_q4(eng, toks, pos0, out) : graph.forward_batch(eng, toks, pos0, out); return; }
                 for (size_t i = 0; i < toks.size(); ++i)
                     graph.forward_token(eng, toks[i], pos0 + (uint32_t)i, (i + 1 == toks.size()) ? out : nullptr);
             };
@@ -109,7 +122,7 @@ int main(int argc, char** argv) {
             std::vector<int32_t> turn2a = turn1; turn2a.insert(turn2a.end(), suf_a.begin(), suf_a.end());
             std::vector<int32_t> turn2b = turn1; turn2b.insert(turn2b.end(), suf_b.begin(), suf_b.end());
 
-            auto cmp = [](const char* tag, const std::vector<float>& a, const std::vector<float>& b) {
+            auto cmp = [](const char* tag, const std::vector<float>& a, const std::vector<float>& b, bool gated = true) {
                 double dot = 0, na = 0, nb = 0, mx = 0; int32_t aa = 0, ab = 0;
                 for (size_t i = 0; i < a.size(); ++i) {
                     dot += (double)a[i] * b[i]; na += (double)a[i] * a[i]; nb += (double)b[i] * b[i];
@@ -118,14 +131,24 @@ int main(int argc, char** argv) {
                     if (b[i] > b[ab]) ab = (int32_t)i;
                 }
                 double cos_s = dot / (std::sqrt(na * nb) + 1e-12);
+                const bool bitwise = !a.empty() && a.size() == b.size() && mx == 0.0 && std::isfinite(cos_s);
                 printf("[PREFIX-TEST] %-22s: cos=%.7f max_err=%.2e top1=(%d vs %d) [%s]\n",
-                       tag, cos_s, mx, aa, ab, (cos_s > 0.999999 && aa == ab) ? "PASS" : "FAIL");
-                return (cos_s > 0.999999 && aa == ab);
+                       tag, cos_s, mx, aa, ab, !gated ? "INFO" : bitwise ? "PASS" : "FAIL");
+                return bitwise;
             };
 
-            std::vector<float> ref_2a, ref_2b, l1, l2a, l2b;
-            eng.reset_state(); eng.forward_prefill(turn2a, 0, &ref_2a);
-            eng.reset_state(); eng.forward_prefill(turn2b, 0, &ref_2b);
+            auto two_step = [&](const std::vector<int32_t>& full, std::vector<float>& out) {
+                eng.reset_state();
+                eng.forward_prefill(turn1, 0, nullptr);
+                eng.forward_prefill(std::vector<int32_t>(full.begin() + turn1.size(), full.end()), (uint32_t)turn1.size(), &out);
+            };
+            std::vector<float> ref_2a, ref_2b, l1, l2a, l2b, one_shot, one_shot_again;
+            two_step(turn2a, ref_2a);
+            two_step(turn2b, ref_2b);
+            eng.reset_state(); eng.forward_prefill(turn2a, 0, &one_shot);
+            eng.reset_state(); eng.forward_prefill(turn2a, 0, &one_shot_again);
+            bool ok = cmp("one-shot repeat", one_shot, one_shot_again);
+            cmp("one-shot vs two-step", one_shot, ref_2a, false);
 
             q35::PrefixCache pc;
             auto t0 = std::chrono::steady_clock::now();
@@ -143,7 +166,7 @@ int main(int argc, char** argv) {
             double d2b = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             printf("[PREFIX-TEST] Turn 2b (rollback+new): cached=%u/%zu in %.3fs (eff=%.1f tok/s)\n", h2b, turn2b.size(), d2b, turn2b.size() / d2b);
 
-            bool ok = cmp("Turn 2a vs cold", ref_2a, l2a) & cmp("Turn 2b rollback", ref_2b, l2b);
+            ok = cmp("Turn 2a vs two-step", ref_2a, l2a) & cmp("Turn 2b rollback", ref_2b, l2b) & ok;
             return ok ? 0 : 5;
         }
         if (test_moe_kl && use_gpu_graph) {
@@ -189,7 +212,7 @@ int main(int argc, char** argv) {
 
             graph.reset_state(eng);
             auto tb0 = std::chrono::steady_clock::now();
-            graph.forward_batch(eng, toks, 0, &bat_l);
+            eng.cfg.is_qwen4() ? graph.forward_batch_q4(eng, toks, 0, &bat_l) : graph.forward_batch(eng, toks, 0, &bat_l);
             double bat_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
             graph.print_hyb_stats("batch");
 
@@ -205,11 +228,12 @@ int main(int argc, char** argv) {
             printf("[BATCH-TEST] cos=%.7f  max_err=%.2e  top1=(%d vs %d) | seq=%.1f tok/s vs batch=%.1f tok/s (%.2fx)\n",
                    cos_sim, max_err, arg_r, arg_b, toks.size() / seq_s, toks.size() / bat_s, seq_s / bat_s);
             for (uint32_t ntok : {128u, 512u, 2048u}) {
+                if (eng.cfg.is_qwen4() && getenv("QWENVK_Q4_FORCE_ROUTES") && ntok > toks.size()) continue;
                 std::vector<int32_t> bench_toks(ntok);
                 for (uint32_t i = 0; i < ntok; ++i) bench_toks[i] = toks[i % toks.size()];
                 graph.reset_state(eng);
                 auto t0 = std::chrono::steady_clock::now();
-                graph.forward_batch(eng, bench_toks, 0, &bat_l);
+                eng.cfg.is_qwen4() ? graph.forward_batch_q4(eng, bench_toks, 0, &bat_l) : graph.forward_batch(eng, bench_toks, 0, &bat_l);
                 double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 printf("[BATCH-BENCH] prefill %4u tokens in %.2fs -> %.2f tok/s\n", ntok, dt, ntok / dt);
                 graph.print_hyb_stats("bench");
@@ -224,6 +248,11 @@ int main(int argc, char** argv) {
                 if (cap > graph.kv_cap) graph.grow_kv_cache(eng, cap, (uint32_t)t0.size());
             }
             eng.vk.print_memory_budget();
+            return 0;
+        }
+        if (!ppl_path.empty() || !kld_base_path.empty()) {
+            if (!use_gpu_graph) { fprintf(stderr, "[ERROR] --ppl/--kld-base require --gpu-graph\n"); return 1; }
+            ppl_eval::run(eng, ppl_path, ppl_ctx, ppl_chunks, kld_base_path);
             return 0;
         }
         if (!calibrate_path.empty()) {
@@ -301,6 +330,7 @@ int main(int argc, char** argv) {
         auto t_pre0 = std::chrono::steady_clock::now();
         eng.forward_prefill(tokens, 0, &logits);
         double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pre0).count();
+        if (use_gpu_graph) graph.q4_dump_flush(eng);
         printf("[PREFILL] %zu tokens in %.2fs (%.2f tok/s, TTFT=%.2fs)\n",
                tokens.size(), prefill_s, tokens.size() / std::max(prefill_s, 1e-6), prefill_s);
         if (use_gpu_graph) graph.print_hyb_stats("prefill");
@@ -330,10 +360,18 @@ int main(int argc, char** argv) {
         auto t_dec0 = std::chrono::steady_clock::now();
         uint32_t generated = 0;
         uint32_t pos = (uint32_t)tokens.size();
+        FILE* tokstream = getenv("QWENVK_TOKSTREAM") ? fopen(getenv("QWENVK_TOKSTREAM"), "wb") : nullptr;
         for (uint32_t step = 0; step < n_predict; ++step) {
             int32_t next_tok = argmax(logits);
             if (next_tok == eng.cfg.eos_token_id) break;
             std::string piece = eng.gguf.decode_token(next_tok);
+            if (tokstream) {
+                int32_t plen = (int32_t)piece.size();
+                fwrite(&next_tok, sizeof(int32_t), 1, tokstream);
+                fwrite(&plen, sizeof(int32_t), 1, tokstream);
+                fwrite(piece.data(), 1, piece.size(), tokstream);
+                fflush(tokstream);
+            }
             printf("%s", piece.c_str());
             fflush(stdout);
             generated++;

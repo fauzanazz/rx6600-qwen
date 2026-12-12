@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer BufW  { uint w[]; };
+layout(std430, binding = 1) readonly buffer BufX  { float x[]; };
+layout(std430, binding = 2) buffer BufY           { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint w_off_bytes;
+    float scale;
+    uint add_mode;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.y;
+    if (row >= pc.M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint row_bytes = pc.K * 2u;
+    uint row_base  = pc.w_off_bytes + row * row_bytes;
+
+    float sum = 0.0;
+    if ((row_base & 3u) == 0u && (pc.K & 1u) == 0u) {
+        // word-aligned rows: each lane reads whole words (two bf16), 4 words in flight per step
+        uint wb = row_base >> 2u, nw = pc.K >> 1u, j = tid;
+        for (; j + 96u < nw; j += 128u) {
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                uint v = w[wb + j + 32u * u], k = 2u * (j + 32u * u);
+                sum += uintBitsToFloat(v << 16u) * x[k] + uintBitsToFloat(v & 0xFFFF0000u) * x[k + 1u];
+            }
+        }
+        for (; j < nw; j += 32u) {
+            uint v = w[wb + j];
+            sum += uintBitsToFloat(v << 16u) * x[2u * j] + uintBitsToFloat(v & 0xFFFF0000u) * x[2u * j + 1u];
+        }
+    } else {
+        for (uint i = tid; i < pc.K; i += 32u) {
+            uint byte = row_base + i * 2u;
+            uint u = (w[byte >> 2u] >> ((byte & 3u) * 8u)) & 0xFFFFu;
+            sum += uintBitsToFloat(u << 16u) * x[i];
+        }
+    }
+    float tot = subgroupClusteredAdd(sum, 32u) * pc.scale;
+    if (tid == 0u) {
+        if (pc.add_mode != 0u) y[row] += tot;
+        else y[row] = tot;
+    }
+}

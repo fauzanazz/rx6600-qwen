@@ -74,8 +74,24 @@ uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
     uint m2 = (((sg >> 4u)  * 0x00204081u) & 0x01010101u); \
     return perm((g1 ^ (m1 * 0xFFu)) + m1, (g2 ^ (m2 * 0xFFu)) + m2); \
 }
+#elif defined(FMT_Q6_K)
+#define LOADER(NAME, BUF) \
+uvec2 NAME(uint row, uint kb, uint g, out vec2 sc) { \
+    uint bo = pc.w_off_u32 * 4u + (row * (pc.K >> 8u) + (kb >> 3u)) * 210u; \
+    uint j = kb & 7u, hf = j >> 2u, qd = j & 3u; \
+    float d = unpackHalf2x16(BUF[(bo + 208u) >> 2u] >> (((bo + 208u) & 2u) * 8u)).x; \
+    uint sb = bo + 192u + 8u * hf + 2u * qd; \
+    sc = vec2(d * float(int(RD8(BUF, sb) << 24u) >> 24), d * float(int(RD8(BUF, sb + 1u) << 24u) >> 24)); \
+    uint bl = bo + 64u * hf + 32u * (qd & 1u) + 8u * g, bh = bo + 128u + 32u * hf + 8u * g; \
+    uint ls = 4u * (qd >> 1u), hs = 2u * qd; \
+    uvec2 v = uvec2(((LD32(BUF, bl) >> ls) & 0x0F0F0F0Fu) | (((LD32(BUF, bh) >> hs) & 0x03030303u) << 4u), \
+                    ((LD32(BUF, bl + 4u) >> ls) & 0x0F0F0F0Fu) | (((LD32(BUF, bh + 4u) >> hs) & 0x03030303u) << 4u)); \
+    uvec2 n = ~v & uvec2(0x20202020u); \
+    v = (v ^ uvec2(0x20202020u)) | (n << 1u) | (n << 2u); \
+    return perm(v.x, v.y); \
+}
 #else
-#error "define one of FMT_Q8_0 / FMT_Q4_K / FMT_IQ3_S"
+#error "define one of FMT_Q8_0 / FMT_Q4_K / FMT_IQ3_S / FMT_Q6_K"
 #endif
 
 #ifdef SWIGLU
@@ -149,10 +165,15 @@ void main() {
                 vec2 wd = (h == 0u) ? wdd.xy : wdd.zw;
                 [[unroll]] for (uint j = 0u; j < 4u; ++j) {
                     int s = dotPacked4x8EXT(int(wa.x), int(xa[j].x)) + dotPacked4x8EXT(int(wa.y), int(xa[j].y))
-                          + dotPacked4x8EXT(int(wa.z), int(xa[j].z)) + dotPacked4x8EXT(int(wa.w), int(xa[j].w))
-                          + dotPacked4x8EXT(int(wb.x), int(xb[j].x)) + dotPacked4x8EXT(int(wb.y), int(xb[j].y))
-                          + dotPacked4x8EXT(int(wb.z), int(xb[j].z)) + dotPacked4x8EXT(int(wb.w), int(xb[j].w));
-                    acc[i][j] += wd.x * (xd[j].x * float(s)) + wd.y * xd[j].y;
+                          + dotPacked4x8EXT(int(wa.z), int(xa[j].z)) + dotPacked4x8EXT(int(wa.w), int(xa[j].w));
+                    int s2 = dotPacked4x8EXT(int(wb.x), int(xb[j].x)) + dotPacked4x8EXT(int(wb.y), int(xb[j].y))
+                           + dotPacked4x8EXT(int(wb.z), int(xb[j].z)) + dotPacked4x8EXT(int(wb.w), int(xb[j].w));
+#ifdef FMT_Q6_K
+                    // Q6_K: one scale per 16 weights, so each half of the 32-block keeps its own scale
+                    acc[i][j] += xd[j].x * (wd.x * float(s) + wd.y * float(s2));
+#else
+                    acc[i][j] += wd.x * (xd[j].x * float(s + s2)) + wd.y * xd[j].y;
+#endif
                 }
             }
         }
