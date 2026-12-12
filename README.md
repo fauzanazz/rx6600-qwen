@@ -136,7 +136,7 @@ python3 wsl_proxy.py 8085
 | `--self-test-only` / `--no-self-test` | off | Run only GPU-vs-CPU shader self-test, or skip it at startup |
 | `--test-batch-equiv` | off | Needs `--gpu-graph`. Verify `forward_batch` vs `forward_token` equivalence, benchmark prefill, exit (4 = fail) |
 | `--test-prefix-cache` | off | Needs `--gpu-graph`. Verify prefix cache hit and rollback parity, exit (5 = fail) |
-| `--test-kv-grow` | off | Needs `--gpu-graph`. Exercise dynamic KV cache growth up to `--ctx`, exit |
+| `--test-kv-grow` | off | Needs `--gpu-graph`. Grow the KV cache up to `--ctx` after half a prompt, with every uncached expert on the CPU (unless `--moe-cpu-thr` >= 1); check that the cached KV bytes are unchanged and that the next logits match a two-step reference (same top-1, plus cos > 0.999 when no expert slots were dropped), exit (6 = fail) |
 | `--test-moe-kl` | off | Needs `--gpu-graph`. Teacher-forced hybrid MoE quality on the first 256 prompt tokens: mean KL and top-1 agreement of `--moe-cpu-thr` 1.0 / 0.3 / 0.2 / 0.15 / 0.1 / 0.05 against exact routing (0), exit |
 
 Exit codes and per-flag details: see [`src/README.md`](src/README.md#interface).

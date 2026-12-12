@@ -29,6 +29,8 @@ namespace q35 {
     } \
 } while (0)
 
+struct KvGrowError : std::runtime_error { using std::runtime_error::runtime_error; };
+
 struct VkBuf {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -586,7 +588,8 @@ struct VkBackend {
         mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         mai.allocationSize = mr.size;
         mai.memoryTypeIndex = find_mem_type(mr.memoryTypeBits, flags);
-        VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &b.memory));
+        try { VK_CHECK(vkAllocateMemory(device, &mai, nullptr, &b.memory)); }
+        catch (...) { vkDestroyBuffer(device, b.buffer, nullptr); throw; }
         VK_CHECK(vkBindBufferMemory(device, b.buffer, b.memory, 0));
 
         if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
@@ -1006,20 +1009,32 @@ struct VkBackend {
         }
     }
 
-    void print_memory_budget() const {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT query_memory_budget() const {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
         budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
         VkPhysicalDeviceMemoryProperties2 mp2{};
         mp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
         mp2.pNext = &budget;
         vkGetPhysicalDeviceMemoryProperties2(phys, &mp2);
+        return budget;
+    }
+
+    VkDeviceSize device_free_bytes() const {
+        const auto budget = query_memory_budget();
+        const uint32_t heap = mem_props.memoryTypes[find_mem_type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)].heapIndex;
+        if (budget.heapBudget[heap] == 0) return ~(VkDeviceSize)0;
+        return budget.heapBudget[heap] > budget.heapUsage[heap] ? budget.heapBudget[heap] - budget.heapUsage[heap] : 0;
+    }
+
+    void print_memory_budget() const {
+        const auto budget = query_memory_budget();
         printf("[VK] Device: %s | Allocated VRAM: %.1f MiB / Limit %.1f MiB\n",
                props.deviceName, vram_allocated / 1048576.0, vram_limit_bytes / 1048576.0);
-        for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; ++i) {
-            if (mp2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+        for (uint32_t i = 0; i < mem_props.memoryHeapCount; ++i) {
+            if (mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
                 printf("[VK] Heap[%u] DEVICE_LOCAL: usage=%.1f MiB / budget=%.1f MiB (size=%.1f MiB)\n",
                        i, budget.heapUsage[i] / 1048576.0, budget.heapBudget[i] / 1048576.0,
-                       mp2.memoryProperties.memoryHeaps[i].size / 1048576.0);
+                       mem_props.memoryHeaps[i].size / 1048576.0);
             }
         }
     }

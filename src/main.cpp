@@ -242,13 +242,62 @@ int main(int argc, char** argv) {
         }
         if (test_kv_grow && use_gpu_graph) {
             printf("[TEST] Exercising dynamic KV cache growth: %u -> 32768 -> 131072 -> %u\n", graph.kv_cap, graph.graph_max_ctx);
-            auto t0 = eng.gguf.encode("Hello GPU world");
-            for (size_t i = 0; i < t0.size(); ++i) graph.forward_token(eng, t0[i], (uint32_t)i, nullptr);
+            if (graph.moe_cpu_thr < 1.0f) graph.moe_cpu_thr = 0.0f;
+            auto t0 = eng.gguf.encode("Explain how a modern GPU memory hierarchy works, including registers, shared memory, L1 and L2 caches, and GDDR6 VRAM bandwidth.");
+            const size_t h = t0.size() / 2;
+            const std::vector<int32_t> first(t0.begin(), t0.begin() + h), rest(t0.begin() + h, t0.end());
+            std::vector<float> ref, got;
+            eng.reset_state();
+            eng.forward_prefill(first, 0, nullptr);
+            eng.forward_prefill(rest, (uint32_t)h, &ref);
+            eng.reset_state();
+            eng.forward_prefill(first, 0, nullptr);
+            auto snap = [&]() {
+                std::vector<uint8_t> s;
+                const size_t tb = (size_t)graph.kv_tok_u32 * 4u, sl = h * tb;
+                for (uint32_t f = 0; f < graph.ful_layers * 2u; ++f) {
+                    s.resize(s.size() + sl);
+                    eng.vk.download_from_offset(graph.buf_kv_cache, (size_t)f * graph.kv_cap * tb, s.data() + s.size() - sl, sl);
+                }
+                if (graph.q4_qsa) {
+                    const size_t stride = (size_t)128u * graph.pool_pairs;
+                    std::vector<uint32_t> pl(stride);
+                    for (uint32_t f = 0; f < graph.ful_layers; ++f) {
+                        eng.vk.download_from_offset(graph.buf_qsa_pooled, (size_t)f * stride * 4u, pl.data(), stride * 4u);
+                        for (uint32_t d = 0; d < 128u; ++d)
+                            for (uint32_t p = 0; p < (h + 3u) / 4u; ++p) {
+                                const uint32_t v = pl[d * graph.pool_pairs + p / 2u] >> ((p & 1u) * 16u);
+                                s.push_back((uint8_t)v);
+                                s.push_back((uint8_t)(v >> 8));
+                            }
+                    }
+                }
+                return s;
+            };
+            const auto kv0 = snap();
+            const uint32_t slots0 = eng.layers[0].cache_slots;
             for (uint32_t cap : {32768u, 131072u, graph.graph_max_ctx}) {
-                if (cap > graph.kv_cap) graph.grow_kv_cache(eng, cap, (uint32_t)t0.size());
+                if (cap <= graph.kv_cap) continue;
+                try { graph.grow_kv_cache(eng, cap, (uint32_t)h); }
+                catch (const q35::KvGrowError& e) { printf("[TEST] %s\n", e.what()); }
             }
+            const bool kv_same = snap() == kv0;
+            eng.forward_prefill(rest, (uint32_t)h, &got);
+            double dot = 0, na = 0, nb = 0, max_err = 0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                dot += (double)ref[i] * got[i]; na += (double)ref[i] * ref[i]; nb += (double)got[i] * got[i];
+                max_err = std::max(max_err, (double)std::fabs(ref[i] - got[i]));
+            }
+            const double cos_s = dot / (std::sqrt(na * nb) + 1e-12);
+            const int top_r = (int)(std::max_element(ref.begin(), ref.end()) - ref.begin());
+            const int top_g = (int)(std::max_element(got.begin(), got.end()) - got.begin());
+            const bool slots_same = eng.layers[0].cache_slots == slots0;
+            const bool ok = kv_same && top_r == top_g && (cos_s > 0.999 || !slots_same);
+            printf("[TEST] KV grow: kv+pool bytes %s (%zu B); logits vs reference (thr=%.2f): cos=%.7f max_err=%.2e top1=(%d vs %d) kv_cap=%u slots=%u->%u [%s]\n",
+                   kv_same ? "preserved" : "CHANGED", kv0.size(), graph.moe_cpu_thr, cos_s, max_err, top_r, top_g, graph.kv_cap,
+                   slots0, eng.layers[0].cache_slots, ok ? "PASS" : "FAIL");
             eng.vk.print_memory_budget();
-            return 0;
+            return ok ? 0 : 6;
         }
         if (!ppl_path.empty() || !kld_base_path.empty()) {
             if (!use_gpu_graph) { fprintf(stderr, "[ERROR] --ppl/--kld-base require --gpu-graph\n"); return 1; }

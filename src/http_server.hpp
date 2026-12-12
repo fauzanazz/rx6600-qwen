@@ -1297,7 +1297,17 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
 
             std::vector<float> logits;
             auto t0 = std::chrono::steady_clock::now();
-            uint32_t cached_toks = pcache.prefill(eng, prompt_tokens, logits, sys_end_pos);
+            uint32_t cached_toks = 0;
+            try {
+                cached_toks = pcache.prefill(eng, prompt_tokens, logits, sys_end_pos);
+            } catch (const KvGrowError& e) {
+                printf("[REQ %llu] failed: %s\n", (unsigned long long)req_counter, e.what());
+                fflush(stdout);
+                send_json(503, "Service Unavailable",
+                          "{\"error\":{\"message\":\"" + json_escape(e.what()) + "\",\"type\":\"server_error\"}}");
+                closesocket(cli);
+                continue;
+            }
             double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (const char* dp = getenv("QWENVK_DUMP_LOGITS")) {
                 if (FILE* f = fopen(dp, "wb")) { fwrite(logits.data(), sizeof(float), logits.size(), f); fclose(f); }
@@ -1412,7 +1422,13 @@ inline void run_openai_server(Qwen35Engine& eng, const std::string& host, int po
                 }
                 emit_segments(segments);
                 if (step + 1 < max_gen) {
-                    eng.forward_token(next_tok, pos++, &logits);
+                    try {
+                        eng.forward_token(next_tok, pos++, &logits);
+                    } catch (const KvGrowError& e) {
+                        printf("[REQ %llu] stopped after %u tokens: %s\n", (unsigned long long)req_counter, completion_tokens, e.what());
+                        fflush(stdout);
+                        break;
+                    }
                     pcache.cached_tokens.push_back(next_tok);
                 }
             }

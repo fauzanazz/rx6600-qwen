@@ -788,6 +788,29 @@ struct GpuGraph {
 
         const VkDeviceSize tok_bytes    = (VkDeviceSize)kv_tok_u32 * sizeof(uint32_t);
         const VkDeviceSize new_kv_bytes = (VkDeviceSize)ful_layers * 2u * new_cap * tok_bytes;
+        constexpr VkDeviceSize budget_margin = 128ull << 20;
+        auto headroom = [&](VkDeviceSize freed = 0) {
+            const VkDeviceSize lim = (vk.vram_limit_bytes + freed > vk.vram_allocated) ? (vk.vram_limit_bytes + freed - vk.vram_allocated) : 0;
+            const VkDeviceSize d0 = vk.device_free_bytes();
+            const VkDeviceSize dev = (d0 > ~VkDeviceSize(0) - freed) ? d0 : d0 + freed;
+            return std::min(lim, dev > budget_margin ? dev - budget_margin : 0);
+        };
+        const uint32_t new_pool_cap = (new_cap + 3u) / 4u, new_pairs = (new_pool_cap + 1u) / 2u;
+        const bool pool_grow = q4_qsa && new_pairs != pool_pairs;
+        const VkDeviceSize pool_bytes = pool_grow ? (VkDeviceSize)ful_layers * 128u * new_pairs * 4u : 0;
+        const VkDeviceSize total_need = new_kv_bytes + pool_bytes;
+        const uint32_t cur_slots = eng.layers[0].cache_slots;
+        const VkDeviceSize slot_stride = lg[0].slot_stride;
+        const VkDeviceSize spare = (cur_slots > 8 && slot_stride > 0) ? (VkDeviceSize)(cur_slots - 8) * L * slot_stride : 0;
+        auto grow_err = [&](const std::string& why) {
+            return KvGrowError("out of GPU memory: KV cache cannot grow from " + std::to_string(kv_cap) + " to " +
+                               std::to_string(new_cap) + " tokens (" + why + ")");
+        };
+        const VkDeviceSize free_est = headroom(buf_kv_cache.size);
+        if (total_need > free_est + spare) {
+            throw grow_err(std::to_string(total_need >> 20) + " MiB needed, " + std::to_string((free_est + spare) >> 20) +
+                           " MiB free after dropping cached experts");
+        }
 
         const uint32_t copy_toks = std::min(valid_tokens, kv_cap);
         const size_t slice_bytes = (size_t)copy_toks * tok_bytes;
@@ -803,22 +826,42 @@ struct GpuGraph {
         }
         vk.destroy_buffer(buf_kv_cache, true);
 
-        uint32_t cur_slots = eng.layers[0].cache_slots;
-        VkDeviceSize slot_stride = lg[0].slot_stride;
-        VkDeviceSize headroom = (vk.vram_limit_bytes > vk.vram_allocated) ? (vk.vram_limit_bytes - vk.vram_allocated) : 0;
-        VkDeviceSize pool_delta = 0;
-        if (q4_qsa) {
-            const uint32_t np_cap = (new_cap + 3u) / 4u, np_pairs = (np_cap + 1u) / 2u;
-            const VkDeviceSize npb = (VkDeviceSize)ful_layers * 128u * np_pairs * 4u;
-            const VkDeviceSize opb = (VkDeviceSize)ful_layers * 128u * pool_pairs * 4u;
-            pool_delta = npb > opb ? npb - opb : 0;
-        }
-        const VkDeviceSize total_need = new_kv_bytes + pool_delta;
-        if (total_need > headroom && cur_slots > 8 && slot_stride > 0) {
+        const VkBufferUsageFlags kv_use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        auto upload_kv = [&](uint32_t cap) {
+            for (uint32_t fidx = 0; slice_bytes > 0 && fidx < ful_layers; ++fidx) {
+                size_t base = (size_t)fidx * 2u * cap * tok_bytes;
+                vk.upload_to_offset(buf_kv_cache, base, saved_kv.data() + (size_t)(fidx * 2u) * slice_bytes, slice_bytes);
+                vk.upload_to_offset(buf_kv_cache, base + (size_t)cap * tok_bytes,
+                                    saved_kv.data() + (size_t)(fidx * 2u + 1u) * slice_bytes, slice_bytes);
+            }
+        };
+        auto bind_kv = [&]() {
+            uint32_t fidx = 0;
+            for (uint32_t l = 0; l < L; ++l) {
+                if (!lg[l].is_full_attn) continue;
+                lg[l].kv_cache_off = fidx * (2u * kv_cap * kv_tok_u32);
+                if (q4_qsa) {
+                    const size_t pooled_off = (size_t)fidx * 128u * pool_pairs * sizeof(uint32_t);
+                    vk.update_ds_binding(lg[l].ds_qsa_pool, 1, buf_qsa_pooled, pooled_off);
+                    vk.update_ds_binding(lg[l].ds_qsa_score, 1, buf_qsa_pooled, pooled_off);
+                }
+                fidx++;
+            }
+            vk.update_ds_binding(ds_full_attn, 1, buf_kv_cache, 0);
+            vk.update_ds_binding(ds_full_attn_split, 1, buf_kv_cache, 0);
+            if (q4_qsa) {
+                vk.update_ds_binding(ds_qsa_kvwrite, 1, buf_kv_cache, 0);
+                vk.update_ds_binding(ds_qsa_attn, 1, buf_kv_cache, 0);
+            }
+        };
+        auto roll_back = [&](const std::string& why) {
+            buf_kv_cache = vk.create_buffer((VkDeviceSize)ful_layers * 2u * kv_cap * tok_bytes, kv_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+            upload_kv(kv_cap);
+            bind_kv();
+            throw grow_err(why);
+        };
+        auto shrink_slots = [&](uint32_t new_slots) {
             swap_cancel();
-            VkDeviceSize deficit = total_need - headroom + (q4_qsa ? (VkDeviceSize)(96u << 20) : 0);
-            uint32_t drop_slots = (uint32_t)((deficit + (VkDeviceSize)L * slot_stride - 1) / ((VkDeviceSize)L * slot_stride));
-            uint32_t new_slots = (cur_slots > drop_slots + 8) ? (cur_slots - drop_slots) : 8u;
             std::vector<std::pair<uint32_t, uint32_t>> evicted;
             const VkBufferUsageFlags exp_use = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             VkDeviceSize park_bytes = 0;
@@ -836,7 +879,7 @@ struct GpuGraph {
                 auto& g  = lg[l];
                 VkBuf old = lw.exp_cache_buf;
                 VkDeviceSize keep_bytes = (VkDeviceSize)new_slots * g.slot_stride;
-                if (vk.vram_allocated + keep_bytes <= vk.vram_limit_bytes) {
+                if (keep_bytes <= headroom()) {
                     lw.exp_cache_buf = vk.create_buffer(keep_bytes, exp_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
                     gpu_copy(old, lw.exp_cache_buf, keep_bytes);
                     vk.destroy_buffer(old, true);
@@ -865,68 +908,55 @@ struct GpuGraph {
             vk.upload_to_offset(buf_exp_map, 0, exp_map_host.data(), exp_map_host.size() * sizeof(int32_t));
             if (!plan_map.empty()) plan_map = exp_map_host;
             if (moe_cpu_thr < 1.0f) prepare_cpu_experts(eng, evicted);
+        };
+
+        const VkDeviceSize room = headroom();
+        if (total_need > room && spare > 0) {
+            VkDeviceSize deficit = total_need - room + (q4_qsa ? (VkDeviceSize)(96u << 20) : 0);
+            uint32_t drop_slots = (uint32_t)((deficit + (VkDeviceSize)L * slot_stride - 1) / ((VkDeviceSize)L * slot_stride));
+            shrink_slots((cur_slots > drop_slots + 8) ? (cur_slots - drop_slots) : 8u);
         }
 
-        buf_kv_cache = vk.create_buffer(new_kv_bytes,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-        if (slice_bytes > 0) {
-            for (uint32_t fidx = 0; fidx < ful_layers; ++fidx) {
-                size_t new_base = (size_t)fidx * 2u * new_cap * tok_bytes;
-                vk.upload_to_offset(buf_kv_cache, new_base, saved_kv.data() + (size_t)(fidx * 2u) * slice_bytes, slice_bytes);
-                vk.upload_to_offset(buf_kv_cache, new_base + (size_t)new_cap * tok_bytes,
-                                    saved_kv.data() + (size_t)(fidx * 2u + 1u) * slice_bytes, slice_bytes);
+        VkBuf new_pool{};
+        for (int attempt = 0;; ++attempt) {
+            try {
+                buf_kv_cache = vk.create_buffer(new_kv_bytes, kv_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+                if (pool_grow) new_pool = vk.create_buffer(pool_bytes, kv_use, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
+                break;
+            } catch (const std::runtime_error& e) {
+                vk.destroy_buffer(buf_kv_cache, true);
+                if (attempt == 0 && eng.layers[0].cache_slots > 8 && slot_stride > 0) { shrink_slots(8); continue; }
+                roll_back(e.what());
             }
         }
+        upload_kv(new_cap);
         kv_cap = new_cap;
-        if (q4_qsa) {
-            const uint32_t new_pool_cap = (new_cap + 3u) / 4u;
-            const uint32_t new_pairs = (new_pool_cap + 1u) / 2u;
-            if (new_pairs != pool_pairs) {
-                const size_t old_stride = (size_t)128u * pool_pairs, new_stride = (size_t)128u * new_pairs;
-                std::vector<uint8_t> repacked((size_t)ful_layers * new_stride * 4u, 0);
-                std::vector<uint8_t> oldl(old_stride * 4u);
-                const uint32_t copy_pools = std::min((valid_tokens + 3u) / 4u, pool_cap);
-                for (uint32_t fi = 0; fi < ful_layers; ++fi) {
-                    vk.download_from_offset(buf_qsa_pooled, (size_t)fi * old_stride * 4u, oldl.data(), oldl.size());
-                    uint32_t* dst = (uint32_t*)(repacked.data() + (size_t)fi * new_stride * 4u);
-                    const uint32_t* srcp = (const uint32_t*)oldl.data();
-                    for (uint32_t d = 0; d < 128u; ++d) {
-                        for (uint32_t pp = 0; pp < copy_pools; ++pp) {
-                            uint32_t ow = srcp[d * pool_pairs + pp / 2u];
-                            uint32_t half = (pp & 1u) ? (ow >> 16) : (ow & 0xffffu);
-                            uint32_t& dw = dst[d * new_pairs + pp / 2u];
-                            if (pp & 1u) dw = (dw & 0xffffu) | (half << 16);
-                            else         dw = (dw & 0xffff0000u) | half;
-                        }
+        if (pool_grow) {
+            const size_t old_stride = (size_t)128u * pool_pairs, new_stride = (size_t)128u * new_pairs;
+            std::vector<uint8_t> repacked((size_t)ful_layers * new_stride * 4u, 0);
+            std::vector<uint8_t> oldl(old_stride * 4u);
+            const uint32_t copy_pools = std::min((valid_tokens + 3u) / 4u, pool_cap);
+            for (uint32_t fi = 0; fi < ful_layers; ++fi) {
+                vk.download_from_offset(buf_qsa_pooled, (size_t)fi * old_stride * 4u, oldl.data(), oldl.size());
+                uint32_t* dst = (uint32_t*)(repacked.data() + (size_t)fi * new_stride * 4u);
+                const uint32_t* srcp = (const uint32_t*)oldl.data();
+                for (uint32_t d = 0; d < 128u; ++d) {
+                    for (uint32_t pp = 0; pp < copy_pools; ++pp) {
+                        uint32_t ow = srcp[d * pool_pairs + pp / 2u];
+                        uint32_t half = (pp & 1u) ? (ow >> 16) : (ow & 0xffffu);
+                        uint32_t& dw = dst[d * new_pairs + pp / 2u];
+                        if (pp & 1u) dw = (dw & 0xffffu) | (half << 16);
+                        else         dw = (dw & 0xffff0000u) | half;
                     }
                 }
-                vk.destroy_buffer(buf_qsa_pooled, true);
-                buf_qsa_pooled = vk.create_buffer((VkDeviceSize)ful_layers * new_stride * 4u,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
-                vk.upload_to_offset(buf_qsa_pooled, 0, repacked.data(), repacked.size());
-                pool_cap = new_pool_cap;
-                pool_pairs = new_pairs;
             }
+            vk.destroy_buffer(buf_qsa_pooled, true);
+            buf_qsa_pooled = new_pool;
+            vk.upload_to_offset(buf_qsa_pooled, 0, repacked.data(), repacked.size());
+            pool_cap = new_pool_cap;
+            pool_pairs = new_pairs;
         }
-        uint32_t fidx = 0;
-        for (uint32_t l = 0; l < L; ++l) {
-            if (!lg[l].is_full_attn) continue;
-            lg[l].kv_cache_off = fidx * (2u * kv_cap * kv_tok_u32);
-            if (q4_qsa) {
-                const size_t pooled_off = (size_t)fidx * 128u * pool_pairs * sizeof(uint32_t);
-                vk.update_ds_binding(lg[l].ds_qsa_pool, 1, buf_qsa_pooled, pooled_off);
-                vk.update_ds_binding(lg[l].ds_qsa_score, 1, buf_qsa_pooled, pooled_off);
-            }
-            fidx++;
-        }
-        vk.update_ds_binding(ds_full_attn, 1, buf_kv_cache, 0);
-        vk.update_ds_binding(ds_full_attn_split, 1, buf_kv_cache, 0);
-        if (q4_qsa) {
-            vk.update_ds_binding(ds_qsa_kvwrite, 1, buf_kv_cache, 0);
-            vk.update_ds_binding(ds_qsa_attn, 1, buf_kv_cache, 0);
-        }
+        bind_kv();
         printf("[GPU-GRAPH] Dynamic KV cache grew -> %u tokens (%.1f MiB KV, %u cached experts/layer, VRAM %.1f MiB)\n",
                kv_cap, (double)new_kv_bytes / 1048576.0, eng.layers[0].cache_slots, (double)vk.vram_allocated / 1048576.0);
     }
