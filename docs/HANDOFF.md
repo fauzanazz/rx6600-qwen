@@ -1,8 +1,8 @@
-# Handoff — qwen35vk (2026-12-09)
+# Handoff — qwen35vk (2026-12-12)
 
 ## Goal
 
-Run `Qwen/Qwen3.5-35B-A3B` (IQ3_XS GGUF, text only) on an AMD RX 6600 (8 GB) with this custom Vulkan engine, and use it as a coding-agent model in `pi`. The user wants speed (target was 100 tok/s decode), a 256K context, and quality close to llama.cpp.
+Run `Qwen/Qwen3.5-35B-A3B` (IQ3_XS GGUF) and, since 2026-12-12, `Qwen4-35B-A3B` (`qwen4exp`, UD-IQ3_XXS GGUF), both text only, on an AMD RX 6600 (8 GB) with this custom Vulkan engine, and use them as coding-agent models in `pi`. The user wants speed (targets: 100 tok/s decode, 1000 tok/s prefill), a 256K context, and quality close to llama.cpp. Qwen3.5 stays supported; new work goes to Qwen4, and the live server serves Qwen4. Qwen4 port notes, quality tables and the optimization log: [`QWEN4_PORT.md`](QWEN4_PORT.md).
 
 User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Commit only when the user asks. The user writes in Indonesian or English.
 
@@ -10,7 +10,9 @@ User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Co
 
 - Windows host: Ryzen 5 5600X (6C/12T, AVX2), 32 GB RAM, RX 6600 (gfx1032). Driven from WSL2; WSL has no ROCm and no `/dev/kfd`, so the engine is a **Windows** exe (Vulkan), cross-compiled from WSL.
 - Repo: `~/github/rx6600-qwen`, branch `main`; all commits are pushed to GitHub.
-- Model (16 GB): `C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf`. Keep it on `C:`: the Windows exe would read a WSL path through 9P, which is slow for a 16 GB mmap. The old folder `/mnt/c/Users/mfauz/qwen35-vk-engine` is otherwise superseded; do not edit code there.
+- Models (keep them on `C:`: the Windows exe would read a WSL path through 9P, which is slow for a 16 GB mmap):
+  - Qwen4: `C:/Users/mfauz/qwen4-models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf` (2 shards; pass the first).
+  - Qwen3.5 (16 GB): `C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf`. The old folder `/mnt/c/Users/mfauz/qwen35-vk-engine` is otherwise superseded; do not edit code there.
 - Toolchain (git-ignored): `tools/vktools/{zig,glslang,include}`.
 
 ## Build and run
@@ -18,12 +20,23 @@ User rules: keep important files in `~/github/rx6600-qwen/`, never in `/tmp`. Co
 ```bash
 cd ~/github/rx6600-qwen
 scripts/build.sh            # all shaders + build/qwen35vk.exe (~22 s); "exe" = exe only
+BUILD_DIR=build_dev scripts/build.sh   # the same into build_dev/ (dev builds; the live server runs build/)
 ```
 
-Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool, not in eval `sh()`):
+Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool, not in eval `sh()`). Services started in an earlier agent session showed `exited` in the next one, so expect to restart them in a new session.
 
 - `qwen35vk-proxy` — `python3 wsl_proxy.py 8085`: WSL `127.0.0.1:8085` → Windows `127.0.0.1:8086` (uses Windows `curl.exe`).
-- `qwen35vk-server` — started from the repo:
+- `qwen35vk-server` — started from the repo; serves **Qwen4** since 2026-12-12:
+
+```bash
+./build/qwen35vk.exe --model C:/Users/mfauz/qwen4-models/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
+  --shaders build --serve --host 127.0.0.1 --port 8086 --gpu-graph --top-k 8 \
+  --ctx 262144 --vram-limit-mb 5300 --threads 8 --no-self-test
+```
+
+Qwen4 notes: the code default `--moe-cpu-thr` is 0.12 for `qwen4exp` (0.15 for Qwen3.5), and `--fast-q4` has no effect on Qwen4. The limit is 5300 MiB, not 6048, because of the VRAM budget (restart rule 6): at 5300 the server caches 50 experts per layer and allocates 5259 MiB.
+
+Qwen3.5 server (the earlier live config; stop the Qwen4 server first, same port; 6048 MiB also needs the budget):
 
 ```bash
 ./build/qwen35vk.exe --model C:/Users/mfauz/qwen35-vk-engine/models/Qwen_Qwen3.5-35B-A3B-IQ3_XS.gguf \
@@ -31,9 +44,11 @@ Live services (`o2ctl services list`; `o2ctl` exists only in the agent bash tool
   --ctx 262144 --vram-limit-mb 6048 --threads 8 --no-self-test --moe-cpu-thr 0.15
 ```
 
-The live service runs the code default `--moe-cpu-thr 0.15` (correct on the probes; with the default `--moe-swap 4`: 47–48 tok/s decode on 513 tokens after a pause, 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context). `--moe-cpu-thr 1.0` skips the CPU work but gives wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
+For Qwen3.5, `--moe-cpu-thr 0.15` is the code default (correct on the probes; with the default `--moe-swap 4`: 47–48 tok/s decode on 513 tokens after a pause, 42.7 / 43.9 / 40.6 tok/s at 12K / 23K / 52K context). `--moe-cpu-thr 1.0` skips the CPU work but gives wrong answers on some prompts (see "Hybrid MoE"); `0.10` is closer to exact. Use `--threads 8` (threads sweep below).
 
-`pi` uses provider `qwen35vk` in `~/.pi/agent/models.json` (`http://127.0.0.1:8085/v1`, model `qwen3.5-35b-a3b`, reasoning on, 262144 context). The `pi` default provider is still `commandcode`; select the model with `--provider qwen35vk`.
+`pi` uses provider `qwen35vk` in `~/.pi/agent/models.json` (`http://127.0.0.1:8085/v1`, reasoning on, 262144 context) with two models, `qwen4-35b-a3b` and `qwen3.5-35b-a3b`. The server ignores the request's `model` field, so both names reach the model the server loaded; `/v1/models` reports that one. No default model is set; select it with `pi --model qwen35vk/qwen4-35b-a3b`.
+
+The Qwen4 entry has a `thinkingLevelMap`: `off`→`off`, `low`→`low`, `medium`→`high`, `high`→`high`, `xhigh`→`xhigh`, `minimal` hidden. The Qwen4 chat template accepts only `xhigh`, `high`, `low` and `off` (default `high`). Without the map, `pi` sends its default `medium`, the server answers HTTP 400 "Unexpected reasoning effort medium", and `pi` shows "Stream ended without finish_reason" (the proxy always answers 200 in stream mode).
 
 Restart rules (all learned the hard way):
 
@@ -42,8 +57,20 @@ Restart rules (all learned the hard way):
 3. Env vars reach the Windows exe only through `WSLENV=NAME1:NAME2 NAME1=... ./build/qwen35vk.exe`.
 4. The Windows command line has a 32K limit; use `--prompt-file` for long CLI prompts.
 5. If `lld-link: Permission denied` appears, the exe is still running; kill it and rebuild.
+6. Other Windows apps share the 8 GB (on 2026-12-12 `dwm.exe` held ~3 GB; Steam, Chrome, Discord and Edge WebView held ~1.2 GB more). The startup line `[VK] Heap[0] DEVICE_LOCAL: usage=... / budget=...` shows what is left. `vkAllocateMemory -2` at startup with no old `qwen35vk.exe` running means `--vram-limit-mb` is above that budget (6048 failed against a 5750 MiB budget); lower the limit.
 
-## Current performance (live server defaults `--moe-cpu-thr 0.15 --moe-swap 4`)
+## Current performance — Qwen4 (2026-12-12, details in `QWEN4_PORT.md` "Optimization log")
+
+| Metric | Value |
+|---|---|
+| Decode (256 tokens after `bench_prime.txt`, `toktest_tmp/goal_bench.sh decode`) | 31.1 tok/s median of 3 at `--vram-limit-mb 6048` (64 cached experts/layer); 28.6 and 30.8 tok/s (2 runs) at 5300 (50/layer) |
+| Prefill (`long12k.txt`, 11586 tokens, `goal_bench.sh prefill`) | 534 tok/s median of 3 at 6048; 462–485 tok/s at 5300 (one outlier run at 342) |
+| Live server at 5300, `pi` traffic | decode 28–30 tok/s; 1.4K-token prompts prefill at 380–419 tok/s; the prefix cache reuses the earlier turn (17–18 new tokens) |
+| Quality vs llama.cpp F16 (`debug/ppl/run_ours.sh`, ctx 512, 20 chunks) | wikitext KLD 0.0426 (limit 0.0484), same top token 91.3%; code-corpus KLD 0.0110, same top token 97.8% |
+
+Limits found by the optimization goal (25 attempts, 9 novel techniques kept): decode is GPU-bound (dense weight reads alone take ~18.5 ms per token, a ~54 tok/s ceiling); prefill is bound by the CPU experts and the GPU kernels at the same time.
+
+## Qwen3.5 performance (`--moe-cpu-thr 0.15 --moe-swap 4`)
 
 | Metric | Value |
 |---|---|
@@ -58,7 +85,7 @@ Optimizations already done this session: command-buffer batching (1 submit per t
 
 Correctness fixes this session (keep them): exact qwen35 pre-tokenizer (`src/gguf.hpp`, `src/unicode_cats.hpp`; token IDs match llama.cpp on 5 cases incl. a 14,812-token pi prompt), chat template renders tool JSON like the official `tojson`, server echoes the prefilled `<think>\n` opener, repetition penalty is opt-in (default 1.0 like llama.cpp), `parse_tool_calls_xml` closes the arguments object (it returned `{"path":"..."` without `}`, so `pi` rejected every tool call).
 
-## Hybrid MoE (option B, `--moe-cpu-thr`) — status after the speed pass
+## Hybrid MoE (option B, `--moe-cpu-thr`) — status after the speed pass (measured on Qwen3.5)
 
 **Root cause of the quality regression** (proven): the GPU graph routes only among the experts cached in VRAM (83 per layer then, 79 now). On a 33-token chat prompt, 39% of the true top-8 router weight went to uncached experts on average. This gave the "How can …" / broken-text replies in pi. `--moe-cpu-thr 0.15` fixes it: the CPU computes the uncached experts of the tokens that need them.
 
@@ -129,7 +156,12 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 
 ## Verification recipes
 
-- Kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.984` at `--moe-cpu-thr 0.15`, same top-1.
+- Qwen4 speed: `toktest_tmp/goal_bench.sh decode|prefill [runs=3] [pause_s=30] [extra flags]` (git-ignored; exe and shaders from `${BUILD_DIR:-build_dev}`, `--vram-limit-mb 6048`, `THR` overrides 0.12); prints each run and the median tok/s.
+- Qwen4 quality: `TAG=<tag> bash debug/ppl/run_ours.sh q4-wiki-cfg <bin_dir>` and `q4-code-cfg`; read the `[KLD-RESULT]` line in `debug/ppl/ours_q4_wiki_<tag>.log` / `ours_q4_code_<tag>.log`. The llama.cpp F16 bases `debug/ppl/base_q4_*_f16.bin` are git-ignored. Paired A/B per chunk: `toktest_tmp/t8/kld_ab.sh <tag> <bin_dir>`, then `python3 toktest_tmp/t8/paired_kld.py <a.log> <b.log>`.
+- Chat template: `bash debug/template/run_tests.sh` (Qwen4 renders vs the jinja reference through `uv`, Qwen3.5 renders vs `base_out/`, token IDs vs `llama_tok`; `llama_tok` is git-ignored and built from `llama_tok.cpp` against llama.cpp).
+- Qwen3.5 regression after engine changes: `toktest_tmp/q35_preport/run.sh <bin_dir> <out_dir>`; `lg12k_1.bin` must be bitwise equal to `toktest_tmp/q35_preport/lg12k_1.bin`, and the prime64 `[OUTPUT]` text must be identical.
+- Live HTTP: through port 8085, check `/v1/models`, a plain and a streamed chat, a tool call and a tool-result round trip; then `pi --no-session --model qwen35vk/qwen4-35b-a3b -p "<tool task>"`, also with the `:off` and `:xhigh` suffixes.
+- Qwen3.5 kernel parity: add `--test-batch-equiv` to the server command without `--serve`; expect `cos ≈ 0.984` at `--moe-cpu-thr 0.15`, same top-1.
 - Quality vs llama.cpp: service `llama-ref` = `./baseline/llama-server.exe -m <gguf> --host 127.0.0.1 --port 8086 -ngl 99 --n-cpu-moe 28 -c 20480 -t 10 --jinja` (stop qwen35vk first; same port). Compare `/completion` `n_probs` with our `--prompt-file <f> --n-predict 1 --dump-logits <out.bin>`; probe prompts live in `toktest_tmp/probe_*.txt`, outputs `toktest_tmp/pl_*.bin`.
 - Real pi traffic: `python3 scripts/replay.py <tag> "Hi" "Bisa apa aja" ...` (needs `debug/pi_req.json`).
 - Kernel time: `scripts/prof_run.sh` (`QWENVK_PROF=1`, ~12.8K-token prefill).
@@ -139,8 +171,8 @@ Swap overhead is not the limit: with temporary toggles that skipped the staging 
 - Hybrid MoE speed: `toktest_tmp/bench.sh <thr> <n_predict> [extra flags]`; read the `[HYBRID decode|prefill|batch|bench]` lines (token-layers sent to the CPU, dropped expert-tokens, syncs, ms per stage).
 - Expert swapping A/B: `sleep 30; toktest_tmp/bench.sh 0.15 513 --moe-swap 4` vs `--moe-swap 0`, alternating; the `[HYBRID decode]` line shows `swaps=` and `swap-worker=` ms.
 - CPU int8 dots (IQ3_S / Q4_K in place, `RowDot` unpacked, Q4S in place and unpacked, 8-row tiles): `tools/vktools/zig/zig c++ -std=c++20 -O2 -mavx2 -mfma -mf16c -Isrc src/cpu_dot_test.cpp -o build/cpu_dot_test && build/cpu_dot_test`, then the same with `-mno-avx2`; exit 0 = all OK.
-- Not done yet: perplexity test of any change.
+- Perplexity / KLD tables for Qwen4 and Qwen3.5: `QWEN4_PORT.md` "Quality".
 
 ## Repo state
 
-Committed on `main`: the docs/scripts setup, the hybrid MoE work (speed pass, in-submit host sync, Q4S CPU experts, expert swapping), the decode kernel work (parallel router top-K, vec4 F32 matvec, GQA-shared, phase-split, int8 Q·K attention), and the prefill work listed under "Current performance"; see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (unknown origin). Sync probes (spikes, git-ignored): `toktest_tmp/syncprobe.cpp`, `toktest_tmp/tlprobe.cpp`, `toktest_tmp/spin_probe.comp`. Route simulators (git-ignored): `toktest_tmp/routesim.py`, `toktest_tmp/sim2.py`–`sim4.py`. Backups of pre-hybrid sources: `backup/*.pre_hybrid` (git-ignored). Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
+Committed and pushed on `main`: the Qwen3.5 work (docs/scripts setup, hybrid MoE, decode and prefill kernels) and the Qwen4 port (`64bbaf1` engine, `7735d99` debug harnesses, `7c40dc3` docs, `9fd6e29` template baselines); see `git log`. Not committed: `2026-12-09_DRIFT_REPORT.md` (a report from the earlier docs session). Git-ignored but needed by the recipes: `toktest_tmp/` (bench scripts, prompts, regression references, sync probes, route simulators), `debug/ppl/base_*_f16.bin` (llama.cpp F16 logits), `models/expert_freq*.bin` (expert maps), `baseline/` (llama.cpp builds), `ref/` (llama.cpp sources). Scratch: `toktest_tmp/t8/pre25/` (16 MB throwaway copy from the optimization goal; safe to delete), `build_dev/`, `build_b128/`, `backup_src_b64/`, `backup/*.pre_hybrid`. Leftovers in the old folder: `build_prev/`, service `qwen35vk-oldshader` (failed), `/tmp/*.comp` scratch.
