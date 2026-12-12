@@ -1,0 +1,8 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>system
+Bạn là trợ lý tiếng Việt. 。مرحبا<|im_end|>
+<|im_start|>user
+Xin chào — emoji 😀🎉 và chữ éèê, , <|im_end|>
+<|im_start|>assistant
+<think>

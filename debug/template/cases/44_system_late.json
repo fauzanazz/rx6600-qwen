@@ -1,0 +1,17 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "first"
+  },
+  {
+   "role": "system",
+   "content": "late system"
+  },
+  {
+   "role": "user",
+   "content": "second"
+  }
+ ],
+ "model": "qwen4"
+}

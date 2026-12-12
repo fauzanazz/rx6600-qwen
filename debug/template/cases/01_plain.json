@@ -1,0 +1,10 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hello, how are you?"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

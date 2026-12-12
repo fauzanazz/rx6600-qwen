@@ -1,0 +1,6 @@
+<|im_start|>system
+padded system<|im_end|>
+<|im_start|>user
+padded user content<|im_end|>
+<|im_start|>assistant
+<think>

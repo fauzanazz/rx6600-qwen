@@ -1,0 +1,39 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "f",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "go"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "e1",
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": ""
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "e1",
+   "content": "ok"
+  }
+ ],
+ "model": "qwen4"
+}

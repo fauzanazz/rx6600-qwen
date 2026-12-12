@@ -1,0 +1,75 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather in a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "units": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calc",
+    "description": "Calculate things.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expr": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expr"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "calc"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "z",
+     "type": "function",
+     "function": {
+      "name": "calc",
+      "arguments": "{\"expr\": \"line one\\nline two\\nline three\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "z",
+   "content": "done"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

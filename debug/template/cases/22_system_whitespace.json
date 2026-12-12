@@ -1,0 +1,14 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "  padded system \n"
+  },
+  {
+   "role": "user",
+   "content": "  padded user content  \n\n"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

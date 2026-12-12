@@ -1,0 +1,12 @@
+{
+ "enable_thinking": true,
+ "reasoning_effort": "off",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

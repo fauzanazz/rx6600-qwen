@@ -1,0 +1,14 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "Bạn là trợ lý tiếng Việt. 。مرحبا"
+  },
+  {
+   "role": "user",
+   "content": "Xin chào — emoji 😀🎉 và chữ éèê, , "
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

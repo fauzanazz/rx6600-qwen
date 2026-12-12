@@ -1,0 +1,49 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "f",
+    "parameters": {
+     "type": "object"
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "go"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "o1",
+     "type": "function",
+     "function": {
+      "name": "f",
+      "arguments": {
+       "obj": true,
+       "count": 3,
+       "items": [
+        "x",
+        "y"
+       ],
+       "nested": {
+        "a": 1
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "o1",
+   "content": "ok"
+  }
+ ],
+ "model": "qwen4"
+}

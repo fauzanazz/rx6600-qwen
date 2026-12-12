@@ -1,0 +1,80 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather in a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "units": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calc",
+    "description": "Calculate things.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expr": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expr"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Weather in Paris?"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "reasoning_content": "Need weather data.",
+   "tool_calls": [
+    {
+     "id": "call_1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\", \"units\": \"c\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_1",
+   "content": "{\"temp\": 18, \"sky\": \"clear\"}"
+  },
+  {
+   "role": "user",
+   "content": "Thanks! And in Berlin?"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

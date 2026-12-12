@@ -1,0 +1,10 @@
+<|im_start|>system
+Reasoning effort is set to high.<|im_end|>
+<|im_start|>user
+hi<|im_end|>
+<|im_start|>assistant
+<think>part one part two</think>answer<|im_end|>
+<|im_start|>user
+next<|im_end|>
+<|im_start|>assistant
+<think>

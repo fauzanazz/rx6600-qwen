@@ -1,0 +1,27 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "hi"
+  },
+  {
+   "role": "assistant",
+   "content": "answer",
+   "reasoning_content": [
+    {
+     "type": "text",
+     "text": "part one "
+    },
+    {
+     "type": "text",
+     "text": "part two"
+    }
+   ]
+  },
+  {
+   "role": "user",
+   "content": "next"
+  }
+ ],
+ "model": "qwen4"
+}

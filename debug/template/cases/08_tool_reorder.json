@@ -1,0 +1,88 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather in a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "units": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calc",
+    "description": "Calculate things.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expr": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expr"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Compare weather in Paris and Berlin."
+  },
+  {
+   "role": "assistant",
+   "content": "Checking both.",
+   "tool_calls": [
+    {
+     "id": "call_a",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    },
+    {
+     "id": "call_b",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Berlin\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_b",
+   "content": "berlin: 5c"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "call_a",
+   "content": "paris: 18c"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

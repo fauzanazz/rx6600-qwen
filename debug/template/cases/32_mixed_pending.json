@@ -1,0 +1,69 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "météo à Paris — unicode é😀",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "double weather"
+  },
+  {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "id": "k1",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"A\"}"
+     }
+    },
+    {
+     "id": "k2",
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"B\"}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "k2",
+   "content": "result B first"
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "k1",
+   "content": "result A second"
+  },
+  {
+   "role": "assistant",
+   "content": "A is warmer."
+  },
+  {
+   "role": "user",
+   "content": "thanks"
+  }
+ ],
+ "model": "qwen4"
+}

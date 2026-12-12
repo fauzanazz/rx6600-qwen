@@ -1,0 +1,12 @@
+{
+ "chat_template_kwargs": {
+  "enable_thinking": "yes"
+ },
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "model": "qwen4"
+}

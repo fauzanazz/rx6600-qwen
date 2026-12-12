@@ -1,0 +1,21 @@
+{
+ "chat_template_kwargs": {
+  "preserve_thinking": false
+ },
+ "messages": [
+  {
+   "role": "user",
+   "content": "q1"
+  },
+  {
+   "role": "assistant",
+   "content": "a1",
+   "reasoning_content": "r1"
+  },
+  {
+   "role": "user",
+   "content": "q2"
+  }
+ ],
+ "model": "qwen4"
+}

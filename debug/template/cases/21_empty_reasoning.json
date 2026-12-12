@@ -1,0 +1,18 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  },
+  {
+   "role": "assistant",
+   "content": "Plain answer with no reasoning field at all."
+  },
+  {
+   "role": "user",
+   "content": "Next"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

@@ -1,0 +1,14 @@
+{
+ "messages": [
+  {
+   "role": "developer",
+   "content": "Answer in JSON only."
+  },
+  {
+   "role": "user",
+   "content": "pi?"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

@@ -1,0 +1,4 @@
+<|im_start|>user
+Only question.<|im_end|>
+<|im_start|>assistant
+<think>

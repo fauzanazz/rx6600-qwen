@@ -1,0 +1,75 @@
+{
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the weather in a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "units": {
+       "type": "string",
+       "enum": [
+        "c",
+        "f"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calc",
+    "description": "Calculate things.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expr": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "expr"
+     ]
+    }
+   }
+  }
+ ],
+ "messages": [
+  {
+   "role": "user",
+   "content": "Calc something."
+  },
+  {
+   "role": "assistant",
+   "content": "Calculating.",
+   "tool_calls": [
+    {
+     "id": "c1",
+     "type": "function",
+     "function": {
+      "name": "calc",
+      "arguments": "{\"expr\": \"1+1\", \"opts\": {\"prec\": 2, \"fast\": true, \"misc\": null, \"tags\": [\"a\", 3, false], \"n\": 1.5}}"
+     }
+    }
+   ]
+  },
+  {
+   "role": "tool",
+   "tool_call_id": "c1",
+   "content": "2"
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

@@ -1,0 +1,19 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": [
+    {
+     "type": "text",
+     "text": "Part one. "
+    },
+    {
+     "type": "text",
+     "text": "Part two."
+    }
+   ]
+  }
+ ],
+ "model": "qwen4",
+ "max_tokens": 64
+}

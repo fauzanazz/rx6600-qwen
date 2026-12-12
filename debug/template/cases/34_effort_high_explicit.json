@@ -1,0 +1,11 @@
+{
+ "enable_thinking": true,
+ "reasoning_effort": "high",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "model": "qwen4"
+}

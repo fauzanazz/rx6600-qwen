@@ -1,0 +1,10 @@
+{
+ "reasoning_effort": "none",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Hi"
+  }
+ ],
+ "model": "qwen4"
+}

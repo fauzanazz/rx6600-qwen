@@ -1,0 +1,19 @@
+{
+ "messages": [
+  {
+   "role": "user",
+   "content": "hi"
+  },
+  {
+   "role": "assistant",
+   "content": "ans",
+   "reasoning_content": "winner",
+   "reasoning": "loser"
+  },
+  {
+   "role": "user",
+   "content": "next"
+  }
+ ],
+ "model": "qwen4"
+}
